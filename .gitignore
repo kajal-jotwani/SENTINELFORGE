@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets and local state
+.env
+.env.local
+*.db
+*.sqlite3
+
+# Sandbox workspaces
+sf-ws-*/
+
+# Node / frontend
+node_modules/
+dist/
+
+# Claude Code personal overrides (settings.json is committed)
+.claude/settings.local.json
+
+# OS
+.DS_Store
