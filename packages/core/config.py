@@ -1,0 +1,111 @@
+"""The only module that reads the environment.
+
+Enforced by tests/test_core_boundaries.py: no other module may touch os.environ or
+os.getenv. Keeping environment access in one place is what makes "no hardcoded secrets"
+checkable rather than aspirational.
+"""
+
+from enum import StrEnum
+from functools import lru_cache
+from typing import Literal, Self
+
+from pydantic import Field, SecretStr, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Provider(StrEnum):
+    OLLAMA = "ollama"
+    GROQ = "groq"
+    ANTHROPIC = "anthropic"
+    DETERMINISTIC = "deterministic"
+
+
+EXTERNAL_PROVIDERS = frozenset({Provider.GROQ, Provider.ANTHROPIC})
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    app_env: str = "local"
+    log_level: str = "INFO"
+    api_host: str = "0.0.0.0"  # noqa: S104 — container binding; exposure is the host's concern
+    api_port: int = 8000
+
+    cors_allow_origins: str = "http://localhost:5173"
+    api_token: SecretStr = SecretStr("")
+    max_upload_bytes: int = Field(default=10_485_760, gt=0)
+    rate_limit_per_minute: int = Field(default=60, gt=0)
+    rate_limit_expensive_per_minute: int = Field(default=10, gt=0)
+
+    default_provider: Provider = Provider.OLLAMA
+    offline: bool = True
+
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "qwen2.5-coder:1.5b"
+    groq_api_key: SecretStr = SecretStr("")
+    groq_model: str = "llama-3.3-70b-versatile"
+    anthropic_api_key: SecretStr = SecretStr("")
+    anthropic_model: str = "claude-sonnet-5"
+
+    embedding_backend: Literal["model2vec", "ollama"] = "model2vec"
+    embedding_model: str = "minishlab/potion-base-8M"
+    embedding_model_path: str = ""
+    retrieval_top_k: int = Field(default=6, gt=0, le=20)
+    rrf_k: int = Field(default=60, gt=0)
+
+    db_path: str = "/tmp/sentinelforge.db"  # noqa: S108 — free tier has no persistent disk
+
+    sandbox_backend: Literal["subprocess", "docker", "auto"] = "auto"
+    sandbox_wall_timeout_s: int = Field(default=30, gt=0)
+    sandbox_cpu_seconds: int = Field(default=20, gt=0)
+    sandbox_memory_mb: int = Field(default=192, gt=0)
+    sandbox_max_processes: int = Field(default=64, gt=0)
+    sandbox_max_file_size_mb: int = Field(default=8, gt=0)
+    sandbox_max_open_files: int = Field(default=64, gt=0)
+    sandbox_max_output_bytes: int = Field(default=262_144, gt=0)
+    sandbox_max_concurrent: int = Field(default=1, gt=0)
+    sandbox_allow_network: bool = False
+
+    approval_ttl_seconds: int = Field(default=600, gt=0)
+
+    @property
+    def cors_origins(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_allow_origins.split(",") if origin.strip()]
+
+    @property
+    def data_processing(self) -> Literal["local", "external"]:
+        return "external" if self.default_provider in EXTERNAL_PROVIDERS else "local"
+
+    @model_validator(mode="after")
+    def _offline_forbids_external_provider(self) -> Self:
+        """Refuse an external provider under OFFLINE at construction, not at call time.
+
+        Failing at startup is preferable to discovering mid-request that documents were
+        sent to a third party.
+        """
+        if self.offline and self.default_provider in EXTERNAL_PROVIDERS:
+            raise ValueError(
+                f"OFFLINE=1 forbids DEFAULT_PROVIDER={self.default_provider.value}; "
+                "use ollama or deterministic, or set OFFLINE=0"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _cpu_budget_within_wall_clock(self) -> Self:
+        """A CPU limit above the wall timeout can never fire, which hides the real control."""
+        if self.sandbox_cpu_seconds > self.sandbox_wall_timeout_s:
+            raise ValueError(
+                "SANDBOX_CPU_SECONDS must not exceed SANDBOX_WALL_TIMEOUT_S, "
+                "or the CPU rlimit is unreachable"
+            )
+        return self
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
