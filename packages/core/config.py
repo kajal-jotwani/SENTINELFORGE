@@ -62,6 +62,7 @@ class Settings(BaseSettings):
     rrf_k: int = Field(default=60, gt=0)
 
     db_path: str = "/tmp/sentinelforge.db"  # noqa: S108 — free tier has no persistent disk
+    repo_path: str = "sample_data/repo"
 
     sandbox_backend: Literal["subprocess", "docker", "auto"] = "auto"
     sandbox_wall_timeout_s: int = Field(default=30, gt=0)
