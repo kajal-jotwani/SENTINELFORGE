@@ -10,15 +10,19 @@ retryable}` with the internal detail kept in the log.
 """
 
 import json
+from pathlib import Path
 from typing import Any
 
 import mcp.types as types
 from mcp.server.lowlevel import Server
 
-from packages.core.errors import SentinelError
+from packages.core.config import get_settings
+from packages.core.errors import InvalidInputError, NotFoundError, SentinelError
 
 from . import tools  # noqa: F401 — importing registers the tools
+from .prompts import DEFAULT_CONSTRAINTS, render_code_task
 from .registry import REGISTRY
+from .resources import MANIFEST_URI, render_manifest
 
 SERVER_NAME = "sentinelforge"
 SERVER_VERSION = "0.1.0"
@@ -73,6 +77,107 @@ async def _call_tool(_context: Any, params: types.CallToolRequestParams) -> type
     )
 
 
+async def _list_resources(
+    _context: Any, _params: types.PaginatedRequestParams | None
+) -> types.ListResourcesResult:
+    return types.ListResourcesResult(
+        resources=[
+            types.Resource(
+                uri=MANIFEST_URI,
+                name="index_manifest",
+                title="Index manifest",
+                description=(
+                    "What is currently indexed: documents, chunk counts, embedding backend, "
+                    "and which documents were quarantined as likely prompt injection."
+                ),
+                mime_type="application/json",
+            )
+        ]
+    )
+
+
+async def _read_resource(
+    _context: Any, params: types.ReadResourceRequestParams
+) -> types.ReadResourceResult:
+    if str(params.uri).rstrip("/") != MANIFEST_URI:
+        raise NotFoundError(
+            f"unknown resource {params.uri}",
+            hint=f"the only resource is {MANIFEST_URI}",
+        )
+    return types.ReadResourceResult(
+        contents=[
+            types.TextResourceContents(
+                uri=params.uri, mime_type="application/json", text=render_manifest()
+            )
+        ]
+    )
+
+
+async def _list_prompts(
+    _context: Any, _params: types.PaginatedRequestParams | None
+) -> types.ListPromptsResult:
+    return types.ListPromptsResult(
+        prompts=[
+            types.Prompt(
+                name="code_task",
+                title="Code task",
+                description=(
+                    "The planning prompt this server's own agent runs under, including the "
+                    "rules that retrieved content is data, that nothing is applied without "
+                    "human approval, and that a test result may only be reported from a real "
+                    "execution."
+                ),
+                arguments=[
+                    types.PromptArgument(
+                        name="task",
+                        description="What to change, in one or two sentences.",
+                        required=True,
+                    ),
+                    types.PromptArgument(
+                        name="repo_path",
+                        description="Repository root the change applies to.",
+                        required=False,
+                    ),
+                    types.PromptArgument(
+                        name="constraints",
+                        description=f"Extra constraints. Defaults to: {DEFAULT_CONSTRAINTS}",
+                        required=False,
+                    ),
+                ],
+            )
+        ]
+    )
+
+
+async def _get_prompt(_context: Any, params: types.GetPromptRequestParams) -> types.GetPromptResult:
+    if params.name != "code_task":
+        raise NotFoundError(
+            f"unknown prompt {params.name!r}", hint="the only prompt is 'code_task'"
+        )
+
+    arguments = params.arguments or {}
+    task = arguments.get("task")
+    if not task:
+        raise InvalidInputError("code_task needs a task", hint="pass task='what you want changed'")
+
+    # Settings, not the full context: rendering a prompt must not require an embedding
+    # model to be loaded. A client asking what the prompt looks like has not asked to index
+    # anything yet.
+    repo_path = arguments.get("repo_path") or str(Path(get_settings().repo_path).resolve())
+    return types.GetPromptResult(
+        description=f"Plan for: {task[:80]}",
+        messages=[
+            types.PromptMessage(
+                role="user",
+                content=types.TextContent(
+                    type="text",
+                    text=render_code_task(task, repo_path, arguments.get("constraints")),
+                ),
+            )
+        ],
+    )
+
+
 def build_server() -> Server[Any]:
     return Server(
         SERVER_NAME,
@@ -80,4 +185,8 @@ def build_server() -> Server[Any]:
         instructions=INSTRUCTIONS,
         on_list_tools=_list_tools,
         on_call_tool=_call_tool,
+        on_list_resources=_list_resources,
+        on_read_resource=_read_resource,
+        on_list_prompts=_list_prompts,
+        on_get_prompt=_get_prompt,
     )
