@@ -1,0 +1,230 @@
+"""The RAG facade: the only surface the MCP tools touch.
+
+Ingestion is one transaction. A document either appears with all of its chunks and their
+vectors, or it does not appear — there is no state where the index claims coverage it
+cannot cite.
+
+The four mechanisms §4.2 of the brief names separately, and where each one lives:
+
+- **Content hashing** — `hashing.content_hash`, stored on the document row.
+- **Incremental re-indexing** — a matching hash returns `skipped_unchanged` without
+  re-embedding anything.
+- **Duplicate detection** — the chunk's primary key *is* its content hash, so a chunk that
+  already exists is linked rather than re-embedded, and the count is reported rather than
+  claimed.
+- **Deletion with reference counting** — dropping a document cascades its links, then
+  chunks left with no link at all are removed. A chunk shared with another document has a
+  surviving link, so it stays.
+"""
+
+import sqlite3
+from datetime import UTC, datetime
+
+from pydantic import BaseModel, ConfigDict
+
+from packages.core.errors import NotFoundError
+from packages.core.types import SourceSpan
+
+from .chunking import Chunk, chunk_units
+from .embeddings import EmbeddingBackend
+from .hashing import chunk_hash, content_hash, document_id
+from .parsers import MediaType, media_type_for, parse
+from .store import Store
+
+
+class IngestResult(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    doc_id: str
+    filename: str
+    collection: str
+    chunks_added: int
+    chunks_deduped: int
+    skipped_unchanged: bool
+
+
+class DocumentSummary(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    doc_id: str
+    collection: str
+    filename: str
+    media_type: str
+    byte_size: int
+    ingested_at: str
+    chunk_count: int
+    injection_severity: str
+
+
+class RagService:
+    def __init__(self, store: Store, embedder: EmbeddingBackend) -> None:
+        self._store = store
+        self._embedder = embedder
+
+    def ingest(self, filename: str, data: bytes, collection: str = "docs") -> IngestResult:
+        media_type = media_type_for(filename)
+        doc_id = document_id(collection, filename)
+        digest = content_hash(data, text=media_type is not MediaType.PDF)
+
+        with self._store.exclusive():
+            return self._ingest_locked(doc_id, filename, data, collection, media_type, digest)
+
+    def _ingest_locked(
+        self,
+        doc_id: str,
+        filename: str,
+        data: bytes,
+        collection: str,
+        media_type: MediaType,
+        digest: str,
+    ) -> IngestResult:
+        existing = self._store.connection.execute(
+            "SELECT content_sha256 FROM documents WHERE doc_id = ?", (doc_id,)
+        ).fetchone()
+        if existing is not None and str(existing["content_sha256"]) == digest:
+            return IngestResult(
+                doc_id=doc_id,
+                filename=filename,
+                collection=collection,
+                chunks_added=0,
+                chunks_deduped=0,
+                skipped_unchanged=True,
+            )
+
+        chunks = chunk_units(parse(filename, data, media_type))
+
+        # Two chunks in one document can hash the same (a repeated licence header). Collapse
+        # them here so the reported counts describe distinct content rather than positions.
+        # One mapping, first occurrence wins: text and span must come from the same chunk or
+        # the citation describes a different position than the text it is attached to.
+        distinct: dict[str, Chunk] = {}
+        for chunk in chunks:
+            distinct.setdefault(chunk_hash(chunk.text), chunk)
+
+        known = self._known_chunk_ids(list(distinct))
+        fresh = [(chunk_id, chunk) for chunk_id, chunk in distinct.items() if chunk_id not in known]
+
+        vectors = self._embedder.embed([chunk.text for _, chunk in fresh]) if fresh else None
+
+        with self._store.transaction() as conn:
+            # A re-ingest replaces the document's links wholesale; the orphan sweep below
+            # then removes whatever the new version no longer references.
+            conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
+            conn.execute(
+                "INSERT INTO documents (doc_id, collection, filename, media_type, "
+                "content_sha256, byte_size, ingested_at, injection_severity) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'low')",
+                (
+                    doc_id,
+                    collection,
+                    filename,
+                    media_type.value,
+                    digest,
+                    len(data),
+                    datetime.now(UTC).isoformat(timespec="seconds"),
+                ),
+            )
+
+            for ordinal, (chunk_id, chunk) in enumerate(distinct.items()):
+                span = chunk.span
+                # INSERT OR IGNORE, never REPLACE: with foreign keys on, REPLACE would
+                # delete the existing chunk row and cascade away its vector. Only content
+                # properties are here, so ignoring an existing row loses nothing.
+                conn.execute(
+                    "INSERT OR IGNORE INTO chunks (chunk_id, text, token_count) VALUES (?, ?, ?)",
+                    (chunk_id, chunk.text, len(chunk.text.split())),
+                )
+                # The citation is written per document, so a re-index refreshes line numbers
+                # and a shared chunk cites each document it actually appears in.
+                conn.execute(
+                    "INSERT OR REPLACE INTO doc_chunks (doc_id, chunk_id, ordinal, filename, "
+                    "locator_kind, page, section, line_start, line_end) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        doc_id,
+                        chunk_id,
+                        ordinal,
+                        span.filename,
+                        span.locator.kind,
+                        span.locator.page,
+                        span.locator.section,
+                        span.locator.line_start,
+                        span.locator.line_end,
+                    ),
+                )
+
+            if vectors is not None:
+                self._store.put_vectors(
+                    [(chunk_id, vectors[row]) for row, (chunk_id, _) in enumerate(fresh)]
+                )
+            self._sweep_orphans(conn)
+            self._store.invalidate()
+
+        return IngestResult(
+            doc_id=doc_id,
+            filename=filename,
+            collection=collection,
+            chunks_added=len(fresh),
+            chunks_deduped=len(distinct) - len(fresh),
+            skipped_unchanged=False,
+        )
+
+    def delete(self, doc_id: str) -> int:
+        """Remove a document and any chunk it was the last referent of."""
+        with self._store.exclusive(), self._store.transaction() as conn:
+            deleted = conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,)).rowcount
+            if not deleted:
+                raise NotFoundError(
+                    f"no document with id {doc_id!r}",
+                    hint="call list_documents to see the indexed corpus and its ids",
+                )
+            removed = self._sweep_orphans(conn)
+            self._store.invalidate()
+        return removed
+
+    def list_documents(self) -> list[DocumentSummary]:
+        rows = self._store.connection.execute(
+            "SELECT d.doc_id, d.collection, d.filename, d.media_type, d.byte_size, "
+            "d.ingested_at, d.injection_severity, COUNT(dc.chunk_id) AS chunk_count "
+            "FROM documents d LEFT JOIN doc_chunks dc ON dc.doc_id = d.doc_id "
+            "GROUP BY d.doc_id ORDER BY d.collection, d.filename"
+        ).fetchall()
+        return [
+            DocumentSummary(
+                doc_id=str(row["doc_id"]),
+                collection=str(row["collection"]),
+                filename=str(row["filename"]),
+                media_type=str(row["media_type"]),
+                byte_size=int(row["byte_size"]),
+                ingested_at=str(row["ingested_at"]),
+                chunk_count=int(row["chunk_count"]),
+                injection_severity=str(row["injection_severity"]),
+            )
+            for row in rows
+        ]
+
+    def span_for(self, chunk_id: str) -> SourceSpan | None:
+        return self._store.span_for(chunk_id)
+
+    # --- internals ----------------------------------------------------------------
+
+    def _known_chunk_ids(self, candidates: list[str]) -> set[str]:
+        if not candidates:
+            return set()
+        placeholders = ",".join("?" * len(candidates))
+        rows = self._store.connection.execute(
+            f"SELECT chunk_id FROM chunks WHERE chunk_id IN ({placeholders})",  # noqa: S608
+            candidates,
+        ).fetchall()
+        return {str(row["chunk_id"]) for row in rows}
+
+    @staticmethod
+    def _sweep_orphans(conn: sqlite3.Connection) -> int:
+        """Delete chunks nothing links to. This *is* the reference count.
+
+        A chunk shared by two documents still has a row in doc_chunks after one of them
+        goes, so it survives; the vector it owns survives with it.
+        """
+        return conn.execute(
+            "DELETE FROM chunks WHERE chunk_id NOT IN (SELECT chunk_id FROM doc_chunks)"
+        ).rowcount
