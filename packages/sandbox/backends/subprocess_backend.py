@@ -398,12 +398,8 @@ class SubprocessBackend:
         try:
             os.killpg(os.getpgid(process.pid), signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
-            with_suppress = getattr(process, "kill", None)
-            if with_suppress is not None:
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
 
 
 def default_python() -> str:

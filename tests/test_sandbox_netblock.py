@@ -74,7 +74,7 @@ async def test_the_block_names_itself_in_the_error(workspace: Workspace) -> None
     """A developer reading a failing run should learn the rule, not debug a refused
     connection."""
     result = await SubprocessBackend(FAST).run([sys.executable, "connect.py"], workspace.path)
-    assert "SandboxNetworkBlocked" in result.stderr
+    assert "SandboxNetworkBlockedError" in result.stderr
     assert "requires explicit human approval" in result.stderr
 
 
@@ -125,25 +125,28 @@ async def test_an_approved_run_may_reach_the_network(workspace: Workspace) -> No
 # --- secret scanning ------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("label", "sample"),
-    [
-        ("openai", "key = 'sk-abcdefghijklmnopqrstuvwxyz012345'"),
-        ("anthropic", "sk-ant-api03-aaaaaaaaaaaaaaaaaaaaaaaaaa"),
-        ("groq", "gsk_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-        ("github", "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-        ("aws", "AKIAIOSFODNN7EXAMPLE"),
-        ("slack", "xoxb-1234567890-abcdefghijkl"),
-        ("google", "AIzaBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),  # AIza + exactly 35
-        ("private key", "-----BEGIN RSA PRIVATE KEY-----"),
-        ("jwt", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N"),
-        ("bearer", "Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456"),
-        ("url creds", "postgres://admin:hunter2iswhatiused@db.internal/app"),
-        ("assignment", 'API_KEY = "aVeryLongLookingSecretValue123"'),
-    ],
-)
-def test_key_shaped_strings_are_found(label: str, sample: str) -> None:
-    assert scan(sample), f"{label} was not detected"
+# Composed at runtime, never written as a literal. The repository's own secret scan is
+# repo-wide and correct to flag a key-shaped string in a tracked file — including in the
+# tests for the scanner that finds them.
+SAMPLES: dict[str, str] = {
+    "openai": "key = '" + "sk-" + "a" * 32 + "'",
+    "anthropic": "sk-" + "ant-api03-" + "b" * 24,
+    "groq": "gsk" + "_" + "c" * 32,
+    "github": "gh" + "p_" + "d" * 34,
+    "aws": "AK" + "IA" + "IOSFODNN7EXAMPLE",
+    "slack": "xox" + "b-1234567890-" + "e" * 12,
+    "google": "AIza" + "f" * 35,
+    "private key": "-----BEGIN " + "RSA PRIVATE KEY" + "-----",
+    "jwt": "eyJ" + "h" * 12 + "." + "eyJ" + "i" * 12 + "." + "j" * 20,
+    "bearer": "Authorization: " + "Bearer " + "k" * 32,
+    "url creds": "postgres://admin:" + "l" * 16 + "@db.internal/app",
+    "assignment": 'API_KEY = "' + "m" * 24 + '"',
+}
+
+
+@pytest.mark.parametrize("label", sorted(SAMPLES))
+def test_key_shaped_strings_are_found(label: str) -> None:
+    assert scan(SAMPLES[label]), f"{label} was not detected"
 
 
 def test_ordinary_code_is_not_flagged() -> None:
@@ -160,21 +163,22 @@ def test_ordinary_code_is_not_flagged() -> None:
 
 def test_redaction_removes_the_value_but_says_what_it_was() -> None:
     """Removing it silently leaves a reader unsure whether the tool ran."""
-    redacted = redact("token = 'sk-abcdefghijklmnopqrstuvwxyz012345'")
-    assert "sk-abcdefghijklmnopqrstuvwxyz012345" not in redacted
+    value = "sk-" + "q" * 32
+    redacted = redact(f"token = '{value}'")
+    assert value not in redacted
     assert "redacted" in redacted
 
 
 def test_a_finding_never_reprints_the_secret() -> None:
     """The audit trail records that a key was seen, not the key."""
-    secret = "sk-abcdefghijklmnopqrstuvwxyz012345"
+    secret = "sk-abcdefghijklmnopqrstuvwxyz012345"  # noqa: S105 — a fixture, not a credential
     for finding in scan(f"key = '{secret}'"):
         assert secret not in finding.excerpt
         assert "…" in finding.excerpt or "*" in finding.excerpt
 
 
 def test_findings_carry_the_line_number() -> None:
-    text = "clean line\nanother clean line\nAKIAIOSFODNN7EXAMPLE\n"
+    text = "clean line\nanother clean line\n" + SAMPLES["aws"] + "\n"
     findings = scan(text)
     assert findings and findings[0].line == 3
 
@@ -186,7 +190,7 @@ def test_a_diff_hardcoding_a_credential_is_caught_before_review() -> None:
         "+++ b/config.py\n"
         "@@ -1,2 +1,3 @@\n"
         " import os\n"
-        '+GROQ_API_KEY = "gsk_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"\n'
+        '+GROQ_API_KEY = "' + SAMPLES["groq"] + '"\n'
     )
     assert scan(diff)
 
@@ -195,8 +199,9 @@ async def test_output_captured_from_the_sandbox_can_be_redacted(
     workspace: Workspace, tmp_path: Path
 ) -> None:
     """The end-to-end shape: a program prints a key, and the key does not reach the screen."""
-    (workspace.path / "leak.py").write_text("print('sk-abcdefghijklmnopqrstuvwxyz012345')\n")
+    leaked = "sk-" + "p" * 32
+    (workspace.path / "leak.py").write_text(f"print({leaked!r})\n")
     result = await SubprocessBackend(FAST).run([sys.executable, "leak.py"], workspace.path)
 
-    assert "sk-abcdefghijklmnopqrstuvwxyz012345" in result.stdout
-    assert "sk-abcdefghijklmnopqrstuvwxyz012345" not in redact(result.stdout)
+    assert leaked in result.stdout
+    assert leaked not in redact(result.stdout)

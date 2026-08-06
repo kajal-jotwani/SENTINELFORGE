@@ -22,6 +22,7 @@ import pytest
 from packages.core.errors import PolicyViolationError
 from packages.sandbox.backends.subprocess_backend import (
     ExecutionStatus,
+    SandboxResult,
     SubprocessBackend,
     build_environment,
 )
@@ -40,7 +41,9 @@ FAST = Limits(
 PROGRAMS = {
     "ok.py": "print('hello from the sandbox')\n",
     "fail.py": "import sys\nsys.exit(3)\n",
-    "forkbomb.py": "import os\nwhile True:\n    try:\n        os.fork()\n    except OSError:\n        pass\n",
+    "forkbomb.py": (
+        "import os\nwhile True:\n    try:\n        os.fork()\n    except OSError:\n        pass\n"
+    ),
     "membomb.py": "x = bytearray(2_000_000_000)\nprint('allocated')\n",
     "spin.py": "while True:\n    pass\n",
     "flood.py": "while True:\n    print('A' * 1000)\n",
@@ -69,7 +72,7 @@ def backend() -> SubprocessBackend:
     return SubprocessBackend(FAST)
 
 
-async def run(backend: SubprocessBackend, workspace: Workspace, script: str):
+async def run(backend: SubprocessBackend, workspace: Workspace, script: str) -> SandboxResult:
     return await backend.run([sys.executable, script], workspace.path)
 
 
@@ -95,8 +98,6 @@ async def test_a_nonzero_exit_is_ran_failed_not_a_pass(
 
 async def test_only_ran_passed_can_claim_a_pass() -> None:
     """The disqualifier the brief names. A type is stronger than a prompt instruction."""
-    from packages.sandbox.backends.subprocess_backend import SandboxResult
-
     for status in ExecutionStatus:
         result = SandboxResult(status=status)
         assert result.tests_passed is (status is ExecutionStatus.RAN_PASSED)

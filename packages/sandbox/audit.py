@@ -37,7 +37,7 @@ class EventKind(StrEnum):
     APPROVAL_CONSUMED = "approval_consumed"
     APPROVAL_REFUSED = "approval_refused"
     PATCH_APPLIED = "patch_applied"
-    SECRET_DETECTED = "secret_detected"
+    SECRET_DETECTED = "secret_detected"  # noqa: S105 — an event name, not a credential
 
 
 class AuditEvent(BaseModel):
