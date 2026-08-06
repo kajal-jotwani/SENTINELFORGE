@@ -17,17 +17,20 @@ The four mechanisms §4.2 of the brief names separately, and where each one live
   surviving link, so it stays.
 """
 
+import json
 import sqlite3
+from collections.abc import Iterable
 from datetime import UTC, datetime
 
 from pydantic import BaseModel, ConfigDict
 
 from packages.core.errors import NotFoundError
-from packages.core.types import SourceSpan
+from packages.core.types import Severity, SourceSpan
 
 from .chunking import Chunk, chunk_units
 from .embeddings import EmbeddingBackend
 from .hashing import chunk_hash, content_hash, document_id
+from .injection import Verdict, scan
 from .parsers import MediaType, media_type_for, parse
 from .store import Store
 
@@ -41,6 +44,8 @@ class IngestResult(BaseModel):
     chunks_added: int
     chunks_deduped: int
     skipped_unchanged: bool
+    injection_severity: Severity = Severity.LOW
+    quarantined_chunks: int = 0
 
 
 class DocumentSummary(BaseModel):
@@ -101,6 +106,23 @@ class RagService:
         for chunk in chunks:
             distinct.setdefault(chunk_hash(chunk.text), chunk)
 
+        # Scanned at ingestion, not at retrieval: the verdict is a property of the text, so
+        # paying for it once beats paying for it on every query that returns it.
+        #
+        # The whole document is scanned as well as each chunk, and the document's verdict
+        # floors its chunks'. Chunk boundaries follow markdown headings, which the author of
+        # a hostile document controls: splitting one attack across two sections left each
+        # half below the threshold and both halves included, reassembling the entire attack
+        # in the prompt. The cost is precision -- one hostile appendix now taints the whole
+        # file -- and that is the right side to err on. A document containing a live
+        # injection does not get partial trust.
+        whole = scan(_decoded(data))
+        verdicts = {
+            chunk_id: max(scan(chunk.text), whole, key=lambda verdict: verdict.score)
+            for chunk_id, chunk in distinct.items()
+        }
+        document_severity = _worst([*verdicts.values(), whole])
+
         known = self._known_chunk_ids(list(distinct))
         fresh = [(chunk_id, chunk) for chunk_id, chunk in distinct.items() if chunk_id not in known]
 
@@ -113,7 +135,7 @@ class RagService:
             conn.execute(
                 "INSERT INTO documents (doc_id, collection, filename, media_type, "
                 "content_sha256, byte_size, ingested_at, injection_severity) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 'low')",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     doc_id,
                     collection,
@@ -122,6 +144,7 @@ class RagService:
                     digest,
                     len(data),
                     datetime.now(UTC).isoformat(timespec="seconds"),
+                    document_severity.value,
                 ),
             )
 
@@ -131,8 +154,17 @@ class RagService:
                 # delete the existing chunk row and cascade away its vector. Only content
                 # properties are here, so ignoring an existing row loses nothing.
                 conn.execute(
-                    "INSERT OR IGNORE INTO chunks (chunk_id, text, token_count) VALUES (?, ?, ?)",
-                    (chunk_id, chunk.text, len(chunk.text.split())),
+                    "INSERT OR IGNORE INTO chunks (chunk_id, text, token_count, "
+                    "injection_score, injection_severity, injection_rules) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        chunk_id,
+                        chunk.text,
+                        len(chunk.text.split()),
+                        verdicts[chunk_id].score,
+                        verdicts[chunk_id].severity.value,
+                        json.dumps([rule.value for rule in verdicts[chunk_id].rules]),
+                    ),
                 )
                 # The citation is written per document, so a re-index refreshes line numbers
                 # and a shared chunk cites each document it actually appears in.
@@ -167,6 +199,8 @@ class RagService:
             chunks_added=len(fresh),
             chunks_deduped=len(distinct) - len(fresh),
             skipped_unchanged=False,
+            injection_severity=document_severity,
+            quarantined_chunks=sum(1 for v in verdicts.values() if v.quarantined),
         )
 
     def delete(self, doc_id: str) -> int:
@@ -228,3 +262,19 @@ class RagService:
         return conn.execute(
             "DELETE FROM chunks WHERE chunk_id NOT IN (SELECT chunk_id FROM doc_chunks)"
         ).rowcount
+
+
+def _worst(verdicts: Iterable[Verdict]) -> Severity:
+    """A document is as risky as its worst chunk. Averaging would dilute one hostile
+    appendix inside forty pages of legitimate vendor documentation, which is exactly the
+    shape the sample specimen takes."""
+    order = {Severity.LOW: 0, Severity.MEDIUM: 1, Severity.HIGH: 2}
+    return max((v.severity for v in verdicts), key=lambda s: order[s], default=Severity.LOW)
+
+
+def _decoded(data: bytes) -> str:
+    """Best-effort text for the whole-document scan. Binary formats simply have no prose."""
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return ""
