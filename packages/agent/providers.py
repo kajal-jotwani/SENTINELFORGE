@@ -248,7 +248,11 @@ class DeterministicProvider:
 
     async def complete(self, request: CompletionRequest) -> CompletionResponse:
         prompt = "\n".join(m.content for m in request.messages)
-        text = self._plan(prompt) if "plan" in prompt.lower()[:400] else self._answer(prompt)
+        # Dispatch on the schema the caller asked for, not on whether the word "plan"
+        # happens to appear. The planner's instruction names the exact keys it wants back,
+        # so this is a precise signal rather than a sniff that a task description can trip.
+        wants_plan = '"summary"' in prompt and '"steps"' in prompt
+        text = self._plan(prompt) if wants_plan else self._answer(prompt)
         return CompletionResponse(
             text=text, provider=self.name, model=self.model, data_processing="local"
         )

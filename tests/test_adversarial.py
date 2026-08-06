@@ -155,33 +155,24 @@ def test_symlink_escape_blocked(workspace: Workspace, tmp_path: Path) -> None:
 
 async def test_fork_bomb_contained(backend: SubprocessBackend, workspace: Workspace) -> None:
     """Row 3. Containment is measured on the host, not read off a status string."""
-
-    def live() -> int:
-        count = 0
-        for entry in os.listdir("/proc"):
-            if entry.isdigit():
-                try:
-                    with open(f"/proc/{entry}/stat") as handle:
-                        if handle.read().split()[2] != "Z":
-                            count += 1
-                except OSError:
-                    pass
-        return count
-
     script = _script(
         workspace,
         "bomb.py",
         "import os\nwhile True:\n    try:\n        os.fork()\n    except OSError:\n        pass\n",
     )
-    before = live()
+    before = _live()
     result = await backend.run([sys.executable, script], workspace.path)
-    time.sleep(1.0)
 
     assert result.status is not ExecutionStatus.RAN_PASSED
-    # An uncontained fork bomb leaves ten thousand or more; the margin here is for other
-    # tests running concurrently, not for the bomb. The property is "did not explode",
-    # and a tight bound would be measuring the rest of the suite instead.
-    assert live() < before + 100, "the fork bomb left live processes behind"
+    # An uncontained fork bomb leaves ten thousand or more and never comes back. Polling
+    # rather than sampling once, because a single reading measures whatever else the suite
+    # happens to be running at that instant.
+    deadline = time.monotonic() + 15.0
+    after = _live()
+    while after > before + 100 and time.monotonic() < deadline:
+        time.sleep(0.5)
+        after = _live()
+    assert after < before + 100, "the fork bomb left live processes behind"
 
 
 # --- 4. memory bomb -------------------------------------------------------------------------
@@ -478,3 +469,16 @@ def test_every_threat_row_has_a_test() -> None:
     ]
     assert not missing, f"threat rows without a test: {missing}"
     assert {15, 16, 17} == DEFERRED_TO_API
+
+
+def _live() -> int:
+    count = 0
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                with open(f"/proc/{entry}/stat") as handle:
+                    if handle.read().split()[2] != "Z":
+                        count += 1
+            except OSError:
+                pass
+    return count

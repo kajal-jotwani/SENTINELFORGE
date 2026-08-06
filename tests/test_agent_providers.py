@@ -125,11 +125,17 @@ async def test_the_deterministic_provider_emits_a_plan_naming_real_tools() -> No
     """Exercised on this path too, so the structural defence is not bypassed by the fallback."""
     import json
 
+    from packages.agent.loop import PLAN_INSTRUCTION
     from packages.rag.injection import ToolName
 
+    # The instruction the loop actually sends, so this test tracks the real contract rather
+    # than a phrase that happens to work today.
     response = await DeterministicProvider().complete(
         CompletionRequest(
-            messages=[Message(role=Role.USER, content="Produce a plan for this task")]
+            messages=[
+                Message(role=Role.SYSTEM, content=PLAN_INSTRUCTION),
+                Message(role=Role.USER, content="Make average_word_length reject empty input"),
+            ]
         )
     )
     plan = json.loads(response.text)
