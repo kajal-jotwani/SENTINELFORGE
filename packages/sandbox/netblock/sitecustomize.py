@@ -15,12 +15,12 @@ sandbox run learns the rule rather than debugging a mysterious connection refusa
 import socket
 
 
-class SandboxNetworkBlocked(OSError):
+class SandboxNetworkBlockedError(OSError):
     pass
 
 
 def _blocked(*_args: object, **_kwargs: object) -> None:
-    raise SandboxNetworkBlocked(
+    raise SandboxNetworkBlockedError(
         "network access is disabled in the SentinelForge sandbox; "
         "enabling it requires explicit human approval"
     )
