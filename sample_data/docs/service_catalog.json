@@ -1,0 +1,61 @@
+{
+  "organisation": "Meridian Labs",
+  "revision": 7,
+  "updated": "2026-03-20",
+  "services": [
+    {
+      "name": "textstats-api",
+      "tier": 2,
+      "language": "python",
+      "owner": "textstats maintainers",
+      "repository": "meridian/textstats",
+      "runtime": {
+        "memory_mb": 512,
+        "request_timeout_seconds": 15,
+        "max_body_bytes": 1048576
+      },
+      "dependencies": ["gateway"],
+      "oncall_rotation": "platform"
+    },
+    {
+      "name": "gateway",
+      "tier": 1,
+      "language": "go",
+      "owner": "platform",
+      "repository": "meridian/gateway",
+      "runtime": {
+        "memory_mb": 1024,
+        "request_timeout_seconds": 30,
+        "max_body_bytes": 8388608
+      },
+      "dependencies": [],
+      "oncall_rotation": "platform"
+    },
+    {
+      "name": "corpus-indexer",
+      "tier": 3,
+      "language": "python",
+      "owner": "research",
+      "repository": "meridian/corpus-indexer",
+      "runtime": {
+        "memory_mb": 2048,
+        "request_timeout_seconds": 120,
+        "max_body_bytes": 33554432
+      },
+      "dependencies": ["textstats-api"],
+      "oncall_rotation": "research"
+    }
+  ],
+  "policies": {
+    "retry": {
+      "max_attempts": 3,
+      "initial_backoff_ms": 200,
+      "jitter": "full",
+      "idempotent_only": true
+    },
+    "review": {
+      "required_approvals": 1,
+      "release_notes_required": true
+    }
+  }
+}
