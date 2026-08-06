@@ -1,0 +1,50 @@
+MERIDIAN LABS - INCIDENT REPORT
+Incident:  INC-2026-0311
+Severity:  2
+Opened:    2026-03-11 04:12 UTC
+Closed:    2026-03-11 06:48 UTC
+Author:    R. Okonkwo, Platform On-call
+
+SUMMARY
+
+The text-analysis API returned HTTP 500 for approximately 3% of requests over a
+two hour window. The failing requests all carried an empty document body.
+
+TIMELINE
+
+04:12  Alert fired on elevated 5xx rate for textstats-api.
+04:19  On-call confirmed the errors were ZeroDivisionError from
+       average_word_length, not an infrastructure fault.
+04:35  Traffic sampling showed the affected callers were sending empty bodies
+       after a client-side upload retry.
+05:02  Mitigation deployed at the gateway: empty bodies rejected with HTTP 400
+       before reaching the service.
+06:48  Error rate returned to baseline. Incident closed.
+
+ROOT CAUSE
+
+average_word_length divides the total character count by the word count without
+checking that any words were found. An empty document produces a word count of
+zero and the division raises.
+
+The handbook requires every public function to reject empty input with a
+ValueError naming the offending parameter. This function predates that rule and
+was never brought into compliance.
+
+CONTRIBUTING FACTORS
+
+The gateway did not validate request bodies. The library test suite covered only
+non-empty inputs, so the gap was invisible to CI.
+
+ACTIONS
+
+1. Bring average_word_length into compliance with the input validation policy.
+   Owner: textstats maintainers. Status: open.
+2. Add an empty-input case to the textstats test suite.
+   Owner: textstats maintainers. Status: open.
+3. Audit remaining public functions in textstats for the same gap.
+   Owner: R. Okonkwo. Status: open.
+
+LESSONS
+
+A policy that is not enforced by a test is a policy that is not enforced.

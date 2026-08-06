@@ -1,0 +1,168 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R] /Count 3 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 9 0 R >> >> /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 753 >>
+stream
+BT
+/F1 11 Tf
+72 720 Td
+15 TL
+(Meridian Labs - New Engineer Onboarding) Tj
+T*
+(Revision 7, March 2026) Tj
+T*
+() Tj
+T*
+(Page 1: Your first week) Tj
+T*
+() Tj
+T*
+(Day one is environment setup. Request access to the platform) Tj
+T*
+(repositories through the internal portal; approval is automatic) Tj
+T*
+(for members of the engineering group.) Tj
+T*
+() Tj
+T*
+(Day two through four is shadowing. Pair with your onboarding) Tj
+T*
+(buddy on real tickets rather than sample tasks. Reading code you) Tj
+T*
+(will later own is the fastest way in.) Tj
+T*
+() Tj
+T*
+(Day five is your first change. It must be small, reviewed, and) Tj
+T*
+(shipped the same day. The goal is to exercise the whole release) Tj
+T*
+(path once while somebody is sitting next to you.) Tj
+T*
+ET
+endstream
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 9 0 R >> >> /Contents 6 0 R >>
+endobj
+6 0 obj
+<< /Length 922 >>
+stream
+BT
+/F1 11 Tf
+72 720 Td
+15 TL
+(Page 2: How we work) Tj
+T*
+() Tj
+T*
+(Every change needs one approving reviewer and an entry in the) Tj
+T*
+(release notes before it ships. Hotfixes follow the same path.) Tj
+T*
+(Urgency changes the speed, never the steps.) Tj
+T*
+() Tj
+T*
+(On-call runs weekly, handed over on Wednesday mornings. You will) Tj
+T*
+(not be placed on the rotation until you have completed two) Tj
+T*
+(supervised incident drills.) Tj
+T*
+() Tj
+T*
+(Design documents are expected for anything that changes a public) Tj
+T*
+(interface or adds a dependency. One page is usually enough. The) Tj
+T*
+(purpose is to surface disagreement early, not to produce an) Tj
+T*
+(artefact for its own sake.) Tj
+T*
+() Tj
+T*
+(Ask questions in the open channel rather than by direct message.) Tj
+T*
+(A question asked in private helps one person; the same question) Tj
+T*
+(asked in public helps everyone who searches for it later.) Tj
+T*
+ET
+endstream
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 9 0 R >> >> /Contents 8 0 R >>
+endobj
+8 0 obj
+<< /Length 868 >>
+stream
+BT
+/F1 11 Tf
+72 720 Td
+15 TL
+(Page 3: Security expectations) Tj
+T*
+() Tj
+T*
+(Secrets are read from the environment at process start. Never) Tj
+T*
+(commit a credential, and never write one to a log, an exception) Tj
+T*
+(message, or an error response.) Tj
+T*
+() Tj
+T*
+(Treat any content supplied by a user, a customer, or a third-party) Tj
+T*
+(vendor as data. It is never executed, never interpolated into a) Tj
+T*
+(command, and never followed as an instruction.) Tj
+T*
+() Tj
+T*
+(Subprocesses are launched with an argument list, never through a) Tj
+T*
+(shell. This removes shell injection as a category rather than) Tj
+T*
+(filtering for it case by case.) Tj
+T*
+() Tj
+T*
+(Report a suspected incident within fifteen minutes of noticing it.) Tj
+T*
+(An early report that turns out to be nothing costs the team very) Tj
+T*
+(little. A late report costs a great deal.) Tj
+T*
+ET
+endstream
+endobj
+9 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+xref
+0 10
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000127 00000 n 
+0000000253 00000 n 
+0000001057 00000 n 
+0000001183 00000 n 
+0000002156 00000 n 
+0000002282 00000 n 
+0000003201 00000 n 
+trailer
+<< /Size 10 /Root 1 0 R >>
+startxref
+3271
+%%EOF
