@@ -1,7 +1,7 @@
 """Tool registrations.
 
-Tools 4-6 land in #20 and tool 7 in #21. Every input model inherits `StrictModel`, so
-`extra="forbid"` is a property of the family rather than nine separate decisions.
+Every input model inherits `StrictModel`, so `extra="forbid"` is a property of the family
+rather than a decision taken once per tool.
 """
 
 from pathlib import Path
@@ -9,8 +9,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from packages.core.errors import InvalidInputError, NotFoundError
+from packages.agent.loop import TaskReport
+from packages.core.errors import InvalidInputError, NotFoundError, ProviderUnavailableError
 from packages.core.types import Severity
+from packages.sandbox.audit import AuditEvent
 
 from .registry import tool
 
@@ -122,6 +124,36 @@ async def ingest_content(payload: IngestInput) -> IngestOutput:
             quarantined_chunks=result.quarantined_chunks,
         ),
     )
+
+
+# --- 1b. delete_document ---------------------------------------------------------------------
+
+
+class DeleteInput(StrictModel):
+    doc_id: str = Field(min_length=1, max_length=128)
+
+
+class DeleteOutput(Output):
+    doc_id: str
+    deleted: bool
+    orphan_chunks_removed: int
+
+
+@tool(
+    "delete_document",
+    description=(
+        "Remove a document from the index. Chunks shared with another document survive; "
+        "only chunks this document was the last referent of are removed."
+    ),
+    timeout_s=15.0,
+    input_model=DeleteInput,
+    output_model=DeleteOutput,
+)
+async def delete_document(payload: DeleteInput) -> DeleteOutput:
+    from .context import get_context
+
+    removed = get_context().rag.delete(payload.doc_id)
+    return DeleteOutput(doc_id=payload.doc_id, deleted=True, orphan_chunks_removed=removed)
 
 
 # --- 2. retrieve_context -------------------------------------------------------------------
@@ -541,3 +573,225 @@ async def apply_patch(payload: ApplyInput) -> ApplyOutput:
         payload.patch_id, payload.approval_token, task_id=payload.task_id
     )
     return ApplyOutput(applied=True, patch_id=payload.patch_id, files_written=written)
+
+
+# --- 7. system_status ------------------------------------------------------------------------
+
+
+class StatusInput(StrictModel):
+    pass
+
+
+class IndexStats(Output):
+    documents: int
+    chunks: int
+    embedded_chunks: int
+    quarantined_documents: int
+
+
+class SandboxStatus(Output):
+    backend: str
+    network: str
+    process_limit_enforced: bool
+    wall_timeout_s: int
+    memory_mb: int
+    max_processes: int
+
+
+class IndexedDocument(Output):
+    doc_id: str
+    filename: str
+    collection: str
+    media_type: str
+    byte_size: int
+    chunks: int
+    ingested_at: str
+    injection_severity: str
+
+
+class StatusOutput(Output):
+    version: str
+    mode: str
+    provider: str
+    model: str
+    data_processing: Literal["local", "external"]
+    offline: bool
+    embedding_backend: str
+    embedding_dimensions: int
+    index: IndexStats
+    sandbox: SandboxStatus
+    capabilities: list[str]
+    documents: list[IndexedDocument]
+
+
+@tool(
+    "system_status",
+    description=(
+        "Everything a client needs to describe the running system: the active provider and "
+        "whether it processes data locally or externally, index statistics, the sandbox "
+        "backend and the limits actually in force, and the tool surface."
+    ),
+    timeout_s=5.0,
+    input_model=StatusInput,
+    output_model=StatusOutput,
+)
+async def system_status(_payload: StatusInput) -> StatusOutput:
+    from packages.agent.providers import build_provider
+
+    from .context import get_context
+    from .registry import REGISTRY
+    from .resources import build_manifest
+    from .server import SERVER_VERSION
+
+    context = get_context()
+    settings = context.settings
+    manifest = build_manifest()
+    backend = context.sandbox.backend
+    limits = context.sandbox.limits
+
+    try:
+        provider = build_provider(settings)
+        provider_name, model, processing = provider.name, provider.model, provider.data_processing
+    except ProviderUnavailableError:
+        # A misconfigured provider must not take down the status endpoint — the status
+        # endpoint is how you find out it is misconfigured. The posture still comes from the
+        # configuration: reporting "local" for an unreachable Groq would put a green LOCAL
+        # badge on a system configured to send documents to a third party.
+        provider_name = settings.default_provider.value
+        model, processing = "unavailable", settings.data_processing
+
+    return StatusOutput(
+        version=SERVER_VERSION,
+        mode="offline" if settings.offline else "online",
+        provider=provider_name,
+        model=model,
+        data_processing=processing,
+        offline=settings.offline,
+        embedding_backend=context.embedder.name,
+        embedding_dimensions=context.embedder.dim,
+        index=IndexStats(
+            documents=manifest["totals"]["documents"],
+            chunks=manifest["totals"]["chunks"],
+            embedded_chunks=manifest["totals"]["embedded_chunks"],
+            quarantined_documents=len(manifest["quarantined_documents"]),
+        ),
+        sandbox=SandboxStatus(
+            backend=backend.name,
+            network=backend.network_mechanism,
+            process_limit_enforced=backend.process_limit_enforced,
+            wall_timeout_s=limits.wall_timeout_s,
+            memory_mb=limits.memory_mb,
+            max_processes=limits.max_processes,
+        ),
+        capabilities=sorted(REGISTRY),
+        documents=[IndexedDocument(**document) for document in manifest["documents"]],
+    )
+
+
+# --- 8. run_task -----------------------------------------------------------------------------
+
+
+class RunTaskInput(StrictModel):
+    task_id: str = Field(min_length=1, max_length=64)
+    prompt: str = Field(min_length=1, max_length=2000)
+    target_files: list[str] = Field(default_factory=list, max_length=20)
+
+
+class RunTaskOutput(Output):
+    report: TaskReport
+
+
+@tool(
+    "run_task",
+    description=(
+        "Run the seven-step agent loop: analyse, plan, retrieve, propose a patch, execute it "
+        "in a disposable copy, self-critique, report. Nothing is applied; the report carries "
+        "a patch_id awaiting human approval."
+    ),
+    timeout_s=180.0,
+    input_model=RunTaskInput,
+    output_model=RunTaskOutput,
+)
+async def run_task(payload: RunTaskInput) -> RunTaskOutput:
+    """The agent runs here rather than in the API, and reaches its own tools through
+    `invoke` — the same validation, timeout and error envelope any other client gets."""
+    from packages.agent.loop import AgentLoop
+    from packages.agent.providers import build_provider
+
+    from .context import get_context
+    from .registry import invoke
+
+    async def call(name: str, arguments: dict[str, object]) -> dict[str, object]:
+        return await invoke(name, arguments)
+
+    loop = AgentLoop(build_provider(get_context().settings), call)
+    return RunTaskOutput(
+        report=await loop.run(payload.task_id, payload.prompt, payload.target_files)
+    )
+
+
+# --- 9. issue_approval -----------------------------------------------------------------------
+
+
+class IssueApprovalInput(StrictModel):
+    task_id: str = Field(min_length=1, max_length=64)
+    patch_id: str = Field(min_length=1)
+
+
+class IssueApprovalOutput(Output):
+    token: str
+    expires_at: str
+    subject_sha256: str
+
+
+@tool(
+    "issue_approval",
+    description=(
+        "Mint a single-use, expiring approval token bound to one exact diff. Call this only "
+        "in response to an explicit human decision: it is the consent that apply_patch "
+        "consumes, and nothing else grants it."
+    ),
+    timeout_s=10.0,
+    input_model=IssueApprovalInput,
+    output_model=IssueApprovalOutput,
+)
+async def issue_approval(payload: IssueApprovalInput) -> IssueApprovalOutput:
+    from packages.sandbox.approvals import Action
+
+    from .context import get_context
+
+    sandbox = get_context().sandbox
+    proposal = sandbox.get(payload.patch_id)
+    approval = sandbox.approvals.issue(payload.task_id, Action.APPLY_PATCH, proposal.unified_diff)
+    return IssueApprovalOutput(
+        token=approval.token,
+        expires_at=approval.expires_at,
+        subject_sha256=approval.subject_sha256,
+    )
+
+
+# --- 10. read_audit --------------------------------------------------------------------------
+
+
+class ReadAuditInput(StrictModel):
+    limit: int = Field(default=100, gt=0, le=500)
+    task_id: str | None = None
+
+
+class ReadAuditOutput(Output):
+    events: list[AuditEvent]
+
+
+@tool(
+    "read_audit",
+    description="Recent sandbox audit events, most recent first. Payloads are redacted.",
+    timeout_s=10.0,
+    input_model=ReadAuditInput,
+    output_model=ReadAuditOutput,
+)
+async def read_audit(payload: ReadAuditInput) -> ReadAuditOutput:
+    from .context import get_context
+
+    return ReadAuditOutput(
+        events=get_context().sandbox.audit.recent(payload.limit, payload.task_id)
+    )

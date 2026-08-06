@@ -45,7 +45,7 @@ import signal
 import sys
 from collections.abc import Callable
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -295,7 +295,7 @@ class SubprocessBackend:
                 stderr="Enabling network access needs explicit human approval.",
             )
 
-        command = list(argv)
+        command = [resolve_interpreter(argv[0]), *argv[1:]]
         if not allow_network and self._unshare_available:
             command = ["unshare", "-rn", *command]
         started = asyncio.get_running_loop().time()
@@ -402,5 +402,15 @@ class SubprocessBackend:
                 process.kill()
 
 
-def default_python() -> str:
-    return sys.executable
+def resolve_interpreter(program: str) -> str:
+    """Map a bare `python` to the interpreter this server runs on.
+
+    The child's PATH is a fixed allowlist, so a bare `python` resolves to the system
+    interpreter — which has none of the project's dependencies, so "run the tests" reports
+    `ran_failed` with `No module named pytest` and says nothing about the patch. Applied
+    after the allowlist check, on the basename, so it cannot introduce a program the policy
+    would have refused.
+    """
+    if PurePosixPath(program).name in {"python", "python3"}:
+        return sys.executable
+    return program

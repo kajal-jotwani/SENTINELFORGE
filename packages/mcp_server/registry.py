@@ -1,8 +1,8 @@
 """One decorator, so every tool guarantee is provable rather than a matter of discipline.
 
 The brief asks for typed schemas, strict validation, structured responses, actionable
-errors and timeouts on every tool. Applying those per tool means nine chances to forget
-one. Applying them in one place means a test can walk the registry and assert them for all
+errors and timeouts on every tool. Applying those per tool means one chance to forget
+them per tool. Applying them in one place means a test can walk the registry and assert them for all
 tools at once, including tools that do not exist yet.
 
 The advertised JSON Schema is generated from the same Pydantic model the handler validates

@@ -41,7 +41,7 @@ Every mandatory line in the brief, and where it is satisfied. This table is the 
 | 1 | Upload/select document set + code repository | `POST /api/ingest`, Ingest screen, `sample_data/` bootstrap |
 | 2 | Parse, chunk, embed, deduplicate, index with source metadata | `packages/rag` (§5) |
 | 3 | Ask a question or submit a coding task | `POST /api/ask`, `POST /api/tasks` |
-| 4 | App invokes MCP tools for retrieval, repo inspection, patch generation, sandbox execution, system status | `services/api/mcp_client.py` → 7 MCP tools (§6) |
+| 4 | App invokes MCP tools for retrieval, repo inspection, patch generation, sandbox execution, system status | `services/api/mcp_client.py` → 11 MCP tools (§6) |
 | 5 | Agent returns plan, cited evidence, reviewable diff, test output, risk notes | `packages/agent` step records (§7) |
 | 6 | Explicit approve/reject; nothing silently applied | Approval tokens (§8.4), `apply_patch` tool |
 
@@ -49,7 +49,7 @@ Every mandatory line in the brief, and where it is satisfied. This table is the 
 
 | Requirement | Where |
 |---|---|
-| Official SDK, ≥5 meaningful tools covering ingestion / retrieval / repo inspection / patch proposal / sandbox execution | `mcp` Python SDK, **7 tools** (§6.1) |
+| Official SDK, ≥5 meaningful tools covering ingestion / retrieval / repo inspection / patch proposal / sandbox execution | `mcp` Python SDK, **11 tools** (§6.1) |
 | ≥1 resource, ≥1 reusable prompt | `sentinelforge://index/manifest`, `code_task` prompt |
 | Typed schemas, strict validation, structured responses, actionable errors, timeouts on every tool | Pydantic in+out models, `@tool` wrapper enforcing `asyncio.timeout` (§6.2) |
 | Health endpoint + integration test proving an MCP client can discover and invoke tools | `GET /api/health`, `system_status` tool, `tests/test_mcp_integration.py` |
@@ -141,7 +141,7 @@ graph TB
         end
 
         subgraph "packages/mcp_server — MCP SDK over stdio"
-            T[7 tools · 1 resource · 1 prompt<br/>typed schemas · timeouts]
+            T[11 tools · 1 resource · 1 prompt<br/>typed schemas · timeouts]
         end
 
         subgraph "Domain packages"
@@ -218,10 +218,12 @@ sentinelforge/
 │      ├─ resources.py             sentinelforge://index/manifest
 │      └─ prompts.py               code_task
 ├─ services/api/
-│  ├─ main.py                      app factory, lifespan
+│  ├─ main.py                      app factory, middleware wiring, lifespan
 │  ├─ mcp_client.py                spawns + owns the MCP session
-│  ├─ middleware/                  request_id, logging, ratelimit, upload_guard
-│  ├─ routes/                      ingest, documents, ask, tasks, system, audit
+│  ├─ middleware.py                request_id, logging, ratelimit, upload guard
+│  ├─ models.py                    request bodies, extra="forbid"
+│  ├─ errors.py                    one envelope for every failure
+│  ├─ routes.py                    ingest, documents, ask, tasks, sandbox, system, audit
 │  └─ bootstrap.py                 idempotent sample-data ingestion at startup
 ├─ tests/                          unit · adversarial · mcp integration · api
 ├─ eval/                           questions.yaml + runner.py
@@ -425,9 +427,11 @@ where the last layer is structural rather than heuristic.
 
 ### 6.1 Tool surface
 
-Seven tools. The brief requires five capabilities; §3.4 additionally names *system status* as an invoked
-tool, and the approval step in §3.6 requires applying a patch to be its own gated operation — so seven is
-what the workflow actually needs, not padding. (It happens to also satisfy the "six or more tools" bonus.)
+Eleven tools plus `ping`. Seven were designed up front: the brief's five capabilities, §3.4's *system
+status* as an invoked tool, and §3.6's approval step making `apply_patch` its own gated operation. The
+remaining four fell out of building the API against the boundary rather than around it — `services/api/**`
+may not import the domain packages, so anything the web app needs must exist as a tool. Each one below
+names the requirement it serves; none is padding.
 
 | # | Tool | Input (abridged) | Output | Timeout |
 |---|---|---|---|---|
@@ -438,6 +442,23 @@ what the workflow actually needs, not padding. (It happens to also satisfy the "
 | 5 | `run_sandbox` | `patch_id?`, `command`, `language`, `approval_token?` | `status`, `exit_code`, `stdout`, `stderr`, `duration_ms`, `limits`, `violations[]`, `truncated` | 60 s |
 | 6 | `apply_patch` | `patch_id`, **`approval_token` (required)** | `applied`, `files_written[]`, `backup_id` | 30 s |
 | 7 | `system_status` | — | `mode`, `provider`, `data_processing: local\|external`, `index_stats`, `sandbox_backend`, `capabilities`, `version` | 5 s |
+| 8 | `delete_document` | `doc_id` | `deleted`, `orphan_chunks_removed` | 15 s |
+| 9 | `run_task` | `task_id`, `prompt`, `target_files[]` | `report` (the full `TaskReport`) | 180 s |
+| 10 | `issue_approval` | `task_id`, `patch_id` | `token`, `expires_at`, `subject_sha256` | 10 s |
+| 11 | `read_audit` | `limit≤500`, `task_id?` | `events[]`, redacted | 10 s |
+
+Why 8-11 exist, given that the API cannot import `packages.rag`, `packages.sandbox` or `packages.agent`:
+
+- **`delete_document`** — §5.2 requires deletion with reference counting and §10's Ingest screen has a
+  delete control. Without the tool the route would have to import `RagService`.
+- **`run_task`** — the agent loop must run behind the boundary. If the API imported `AgentLoop` to run it,
+  the boundary would be a naming convention and the AST test guarding it would enforce nothing.
+- **`issue_approval`** — the approval token is minted by `packages.sandbox`. Note what this moves: the
+  *human decision* is now the HTTP POST rather than anything the MCP server can observe, so `/api/tasks/
+  {id}/approve` checks that the patch being approved is the one that task proposed. A client of the MCP
+  server directly (Inspector, Claude Desktop) can mint and spend a token for a `patch_id` it knows; the
+  token's binding, single use and expiry still hold, but the consent is the caller's.
+- **`read_audit`** — §9.4 puts the audit trail at `GET /api/audit` and on the System screen.
 
 **Resource** — `sentinelforge://index/manifest`: live index statistics and document inventory, so an MCP
 client can see the corpus without calling a tool.
@@ -471,7 +492,9 @@ The API spawns `python -m packages.mcp_server` at startup and holds one `ClientS
 lifetime, serialised by an `asyncio.Lock` (stdio is a single duplex stream; concurrent interleaving would
 corrupt it). Consequences we accept and document: tool calls are serialised, which on a 0.1-CPU free
 instance is the correct behaviour anyway (§12.4). If the child dies, the client reconnects with backoff
-and `/api/health` reports `degraded` in the meantime — it never lies about being healthy.
+and `/api/health` reports `degraded` in the meantime — it never lies about being healthy. Health *probes*
+rather than reading a flag: nothing marks the session dead when the child is killed, so a check built on
+the connection object answers `ok` indefinitely after the process is gone.
 
 The same module runs standalone, so **MCP Inspector or Claude Desktop can connect to it** — demonstrated
 live in the video as third-party proof that the protocol implementation is real.
@@ -578,6 +601,16 @@ runtime available to us, so the deployed sandbox is OS-level rather than kernel-
 mitigation is depth — every control in §8.2 is independent, and the command allowlist means the sandbox
 never runs an arbitrary shell in the first place.
 
+**What OS-level isolation does not give us**, stated plainly rather than left for a reader to discover.
+Code that does reach execution — `pytest` running the repository's own tests is the intended case — runs
+as the server's uid when the server is already unprivileged, and `unshare -rn` is unavailable on Render.
+So that code can read and write paths outside the workspace, and can reach the network through `ctypes`,
+which patching the `socket` module does not cover. The workspace copy protects the user's repository from
+the *patch*; it does not sandbox a hostile test file. The controls that remain load-bearing are the ones
+that decide **what gets to run at all**: the command allowlist, the module allowlist, the read containment
+and the approval gate on anything that can express arbitrary source. `docker` is the backend that closes
+the rest, and it is selected automatically wherever a daemon is reachable.
+
 ### 8.2 Controls
 
 | Control | Mechanism | Default |
@@ -595,6 +628,8 @@ never runs an arbitrary shell in the first place.
 | Network | Injected `sitecustomize.py` raises on `socket.socket`/`connect`; no network binaries in the allowlist; `unshare -rn` when the kernel permits (probed, not assumed) | **off** |
 | Output | Streaming reader kills past the cap and sets `truncated=true` | 256 KB |
 | Commands | Allowlist: `python`, `pytest`, `ls`, `cat`, `node`. Argv only — **never `shell=True`** | — |
+| Module allowlist | `python -m X` only for `pytest`/`unittest`; anything else needs approval, like `-c`. `timeit -s`, `pdb` and `http.server` all take arbitrary source, so gating `-c` alone gates the spelling rather than the capability | — |
+| Read containment | `ls`/`cat` refuse absolute paths and `..`. They exist to make a failed run diagnosable, and given a host path they are a file-read primitive against `/proc/<parent>/environ` instead | — |
 | Writable files | Extension allowlist: `.py .md .txt .json .js .ts .toml .cfg` | — |
 | Paths | `realpath` containment + `lstat`/`O_NOFOLLOW` symlink rejection, `..` rejected pre-resolution | — |
 | Secrets | Key-shaped-string scan of diffs and captured output before display | — |
@@ -677,9 +712,12 @@ under `OFFLINE=1`.
 
 ### 9.3 API security defaults
 
-CORS: explicit origin allowlist from settings, no wildcard when credentials are enabled. Uploads:
-`MAX_UPLOAD_BYTES` enforced by streaming (never `await file.read()` unbounded), extension + MIME allowlist,
-filename sanitisation against traversal. Access control: optional `API_TOKEN`; when set, mutating routes
+CORS: explicit origin allowlist from settings; `*` and credentials are never configured together, because
+browsers refuse that pair and configuring it would leave a control that only appears to work. Uploads:
+`MAX_UPLOAD_BYTES` enforced by streaming (never `await file.read()` unbounded) and filename sanitisation
+against traversal, control characters and bidi overrides. The corpus API is JSON-only — there is no
+multipart path and therefore no MIME to check; the type control is the extension allowlist in
+`packages/rag/parsers/base.py`, which refuses an unsupported suffix before any parser sees the bytes. Access control: optional `API_TOKEN`; when set, mutating routes
 require it — off by default so the evaluator needs no credential, which is itself a requirement. Rate
 limiting: in-process token bucket per IP per route class, with tighter limits on the expensive routes
 (`/ask`, `/tasks`). Errors: one exception handler producing
@@ -725,7 +763,7 @@ check: lint typecheck test eval    # ruff → mypy --strict → pytest → retri
 | Suite | Count | Contents |
 |---|---|---|
 | Adversarial / security | 18 | Every row of §8.3 |
-| MCP integration | 5 | Real client session; discovery of 7 tools + resource + prompt; invocation of each; `extra="forbid"` rejection; timeout behaviour |
+| MCP integration | 5 | Real client session; tool discovery + resource + prompt; invocation of each; `extra="forbid"` rejection; timeout behaviour; configuration and request id crossing the process boundary |
 | RAG | 6 | Citation spans per format, doc dedup, chunk dedup, incremental re-index, deletion + reference counting, offline enforcement |
 | Agent | 3 | Full loop with the deterministic provider, diff validation, honest reporting |
 | API | 4 | Health, OpenAPI completeness, error envelope shape, SSE stream |
@@ -815,7 +853,7 @@ deployment. It is also why `RLIMIT_AS` is env-tunable: 192 MB on Render, higher 
 |---|---|---|
 | M0 | Foundations | `make check` runs green on an empty suite; CI passes |
 | M1 | RAG | Ingest → retrieve with correct citations; dedup, re-index, delete, injection tests pass |
-| M2 | MCP | 7 tools discoverable and invocable by a real client; integration test passes |
+| M2 | MCP | every tool discoverable and invocable by a real client; integration test passes |
 | M3 | Sandbox | All 18 adversarial tests pass |
 | M4 | Agent + API | Full task lifecycle through MCP with approval enforced |
 | M5 | Web | Four screens complete against the real API |

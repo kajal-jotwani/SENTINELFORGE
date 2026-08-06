@@ -16,8 +16,10 @@ from typing import Any
 import mcp.types as types
 from mcp.server.lowlevel import Server
 
+from packages.core import VERSION
 from packages.core.config import get_settings
 from packages.core.errors import InvalidInputError, NotFoundError, SentinelError
+from packages.core.logging import REQUEST_ID_META_KEY, bind_request_id
 
 from . import tools  # noqa: F401 — importing registers the tools
 from .prompts import DEFAULT_CONSTRAINTS, render_code_task
@@ -25,7 +27,7 @@ from .registry import REGISTRY
 from .resources import MANIFEST_URI, render_manifest
 
 SERVER_NAME = "sentinelforge"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = VERSION
 
 INSTRUCTIONS = (
     "SentinelForge indexes documents and a code repository locally, answers questions with "
@@ -64,6 +66,12 @@ async def _list_tools(
 
 async def _call_tool(_context: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
     from .registry import invoke
+
+    # §9.4: one id traces an HTTP request through the protocol boundary into an execution.
+    # It travels in `_meta` rather than in `arguments` because it is transport metadata, not
+    # part of any tool's contract — and every tool input model is extra="forbid".
+    supplied = (params.meta or {}).get(REQUEST_ID_META_KEY)
+    bind_request_id(str(supplied) if isinstance(supplied, str) else None)
 
     try:
         payload = await invoke(params.name, params.arguments)

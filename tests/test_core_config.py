@@ -1,7 +1,7 @@
 import pytest
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
-from packages.core.config import Provider, Settings
+from packages.core.config import CHILD_ENVIRONMENT_EXCLUDED, Provider, Settings
 
 # Deliberately not shaped like a real Groq key: tests/test_repo_structure.py scans tracked
 # files for credential patterns, and a realistic-looking fixture trips it.
@@ -69,6 +69,66 @@ def test_cors_origins_parsed_from_comma_list() -> None:
 def test_out_of_range_limits_are_rejected(field: str, value: int) -> None:
     with pytest.raises(ValidationError):
         _settings(**{field: value})
+
+
+# --- the environment handed to the spawned MCP server ----------------------------------------
+
+
+def test_every_setting_survives_the_round_trip_to_the_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The child re-parses these, so a value that stringifies badly reverts it to a default.
+
+    Rebuilt from the real environment rather than from keyword arguments, because that is
+    the only path where `case_sensitive=False` applies — the uppercase names are matched by
+    the env source, and passing them as kwargs would silently exercise nothing.
+
+    Asserted field by field rather than spot-checked: bools, ints and the provider enum each
+    take a different route through `str()`, and a divergence means the process doing the
+    work is configured differently from the one that reported the configuration.
+    """
+    parent = _settings(
+        offline=False,
+        default_provider=Provider.GROQ,
+        groq_api_key=FAKE_KEY,
+        sandbox_allow_network=True,
+        rrf_k=17,
+        db_path="/tmp/round-trip.db",  # noqa: S108
+    )
+    for name, value in parent.child_environment().items():
+        monkeypatch.setenv(name, value)
+    child = Settings(_env_file=None)
+
+    for name in Settings.model_fields:
+        if name in CHILD_ENVIRONMENT_EXCLUDED:
+            continue
+        assert getattr(child, name) == getattr(parent, name), f"{name} did not survive"
+
+
+def test_a_field_that_cannot_round_trip_fails_loudly() -> None:
+    """ "Derived from the fields" is only safe if an unrepresentable field is an error."""
+
+    class WithAList(Settings):
+        extra_origins: list[str] = Field(default_factory=lambda: ["a", "b"])
+
+    with pytest.raises(TypeError, match="round-trip"):
+        WithAList(_env_file=None).child_environment()
+
+
+def test_the_api_credential_is_not_handed_to_the_child() -> None:
+    """Nothing behind the boundary authenticates HTTP requests, and the sandbox runs as a
+    child of that process — so an unused secret in its environment is pure exposure."""
+    environment = _settings(api_token=FAKE_KEY).child_environment()
+
+    assert "API_TOKEN" not in environment
+    assert FAKE_KEY not in environment.values()
+
+
+def test_the_provider_key_does_cross_because_the_child_calls_the_provider() -> None:
+    environment = _settings(
+        offline=False, default_provider=Provider.GROQ, groq_api_key=FAKE_KEY
+    ).child_environment()
+    assert environment["GROQ_API_KEY"] == FAKE_KEY
 
 
 def test_env_example_covers_every_setting() -> None:

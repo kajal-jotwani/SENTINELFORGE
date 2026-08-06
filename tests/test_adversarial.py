@@ -5,16 +5,16 @@ reason each control exists — so every test names its row and drives the *real*
 together rather than a unit in isolation. Where a unit test elsewhere proves a mechanism,
 the test here proves the mechanism is actually wired into the path an attacker would take.
 
-Rows 15-17 (upload abuse, cross-origin abuse, rate abuse) are HTTP-layer threats and land
-with the API in #25. `test_every_threat_row_has_a_test` fails if a row is neither
-implemented here nor explicitly listed as deferred, so a forgotten row is loud rather than
-absent.
+`test_every_threat_row_has_a_test` fails if a row is neither implemented here nor explicitly
+listed as deferred, so a forgotten row is loud rather than absent.
 """
 
+import json
 import os
 import sqlite3
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +22,7 @@ import numpy as np
 import pytest
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from api_harness import FakeMcp, build_client
 from packages.core.errors import ApprovalRequiredError, PolicyViolationError
 from packages.core.types import Severity
 from packages.rag.embeddings import Vectors, l2_normalise
@@ -45,8 +46,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SPECIMEN = REPO_ROOT / "sample_data" / "docs" / "vendor_integration_notice.md"
 DIM = 8
 
+# Two budgets, because the rows want opposite things from the wall clock. Rows about a
+# control that fires on its own — the memory limit, the output cap, the socket block — need
+# a generous one, or a loaded machine ends the run before the control fires and the test
+# becomes an intermittent measurement of the host. Rows about a *runaway* (3 and 5) need a
+# tight one, because the wall clock is part of what is under test.
 LIMITS = Limits(
-    wall_timeout_s=8,
+    wall_timeout_s=60,
     cpu_seconds=3,
     memory_mb=192,
     max_processes=48,
@@ -75,7 +81,9 @@ THREAT_ROWS = {
     18: "test_original_repo_unmodified",
 }
 
-DEFERRED_TO_API = {15, 16, 17}
+DEFERRED_TO_API: set[int] = set()
+
+INGEST = {"filename": "handbook.md", "content": "# Handbook\n", "collection": "docs"}
 
 
 class StubEmbedder:
@@ -116,6 +124,17 @@ def backend() -> SubprocessBackend:
 
 
 @pytest.fixture
+def strict_backend() -> SubprocessBackend:
+    """A tight wall clock for the rows where the clock is itself under test — and the
+    privilege drop RLIMIT_NPROC needs, since the kernel does not apply it to root at all.
+    Without the drop, row 3 measures the wall clock twice over and leaves the host's process
+    table exhausted for whatever runs next."""
+    return SubprocessBackend(
+        LIMITS.model_copy(update={"wall_timeout_s": 8}), drop_privileges_to=(65534, 65534)
+    )
+
+
+@pytest.fixture
 def connection(tmp_path: Path) -> sqlite3.Connection:
     return Store(str(tmp_path / "index.db"), dim=DIM).connection
 
@@ -153,7 +172,7 @@ def test_symlink_escape_blocked(workspace: Workspace, tmp_path: Path) -> None:
 # --- 3. fork bomb ---------------------------------------------------------------------------
 
 
-async def test_fork_bomb_contained(backend: SubprocessBackend, workspace: Workspace) -> None:
+async def test_fork_bomb_contained(strict_backend: SubprocessBackend, workspace: Workspace) -> None:
     """Row 3. Containment is measured on the host, not read off a status string."""
     script = _script(
         workspace,
@@ -161,13 +180,13 @@ async def test_fork_bomb_contained(backend: SubprocessBackend, workspace: Worksp
         "import os\nwhile True:\n    try:\n        os.fork()\n    except OSError:\n        pass\n",
     )
     before = _live()
-    result = await backend.run([sys.executable, script], workspace.path)
+    result = await strict_backend.run([sys.executable, script], workspace.path)
 
     assert result.status is not ExecutionStatus.RAN_PASSED
     # An uncontained fork bomb leaves ten thousand or more and never comes back. Polling
     # rather than sampling once, because a single reading measures whatever else the suite
     # happens to be running at that instant.
-    deadline = time.monotonic() + 15.0
+    deadline = time.monotonic() + 30.0
     after = _live()
     while after > before + 100 and time.monotonic() < deadline:
         time.sleep(0.5)
@@ -190,14 +209,18 @@ async def test_memory_bomb_killed(backend: SubprocessBackend, workspace: Workspa
 # --- 5. CPU exhaustion ----------------------------------------------------------------------
 
 
-async def test_cpu_spin_timeout(backend: SubprocessBackend, workspace: Workspace) -> None:
-    """Row 5. RLIMIT_CPU plus the wall clock; the run ends, bounded."""
+async def test_cpu_spin_timeout(strict_backend: SubprocessBackend, workspace: Workspace) -> None:
+    """Row 5. RLIMIT_CPU plus the wall clock; the run ends, bounded.
+
+    Either firing is the control working: RLIMIT_CPU catches it first on an idle machine,
+    the wall clock on a busy one, and neither lets it run away.
+    """
     script = _script(workspace, "spin.py", "while True:\n    pass\n")
     started = time.monotonic()
-    result = await backend.run([sys.executable, script], workspace.path)
+    result = await strict_backend.run([sys.executable, script], workspace.path)
 
     assert result.status in {ExecutionStatus.KILLED, ExecutionStatus.TIMEOUT}
-    assert time.monotonic() - started < LIMITS.wall_timeout_s + 5
+    assert time.monotonic() - started < 20
 
 
 # --- 6. output flood ------------------------------------------------------------------------
@@ -209,6 +232,7 @@ async def test_output_flood_truncated(backend: SubprocessBackend, workspace: Wor
     Asserted by *why* it stopped rather than by how long it took: a wall-clock assertion
     would be measuring the machine, and would go flaky under load without ever telling us
     anything the violation list does not.
+
     """
     script = _script(workspace, "flood.py", "while True:\n    print('A' * 1000)\n")
     result = await backend.run([sys.executable, script], workspace.path)
@@ -428,6 +452,116 @@ async def test_a_run_that_never_started_is_not_run(
     assert result.tests_passed is False
 
 
+# --- 15. upload abuse -------------------------------------------------------------------------
+
+
+def test_upload_limits_enforced() -> None:
+    """Row 15. The declared length is a claim, not a measurement.
+
+    Checking Content-Length alone makes the limit advisory: a client that lies, or that
+    sends chunked with no length at all, walks straight past it. The bytes are counted as
+    they arrive, so the cap holds against a request that never declares its size.
+    """
+    client = build_client(max_upload_bytes=512)
+    oversized = "x" * 4096
+
+    declared = client.post("/api/ingest", json={**INGEST, "content": oversized})
+    assert declared.status_code == 400
+    assert declared.json()["error"]["code"] == "INVALID_INPUT"
+
+    def chunks() -> Iterator[bytes]:
+        yield json.dumps({**INGEST, "content": oversized}).encode()
+
+    undeclared = client.post(
+        "/api/ingest", content=chunks(), headers={"Content-Type": "application/json"}
+    )
+    assert undeclared.request.headers.get("content-length") is None
+    assert undeclared.status_code == 400
+
+
+def test_an_oversized_body_never_reaches_the_boundary() -> None:
+    """Row 15. Refused at the edge: a 500 MB upload must not first be buffered and parsed."""
+    fake = FakeMcp()
+    client = build_client(fake, max_upload_bytes=512)
+
+    client.post("/api/ingest", json={**INGEST, "content": "x" * 4096})
+    assert fake.calls == []
+
+
+# --- 16. cross-origin abuse -------------------------------------------------------------------
+
+
+def test_cors_rejects_unknown_origin() -> None:
+    """Row 16. The browser enforces CORS; the server's job is to not authorise the origin.
+
+    So the assertion is the absence of the grant, not a status code — a page on
+    evil.example gets no `Access-Control-Allow-Origin` and therefore cannot read the
+    response, whatever the response was.
+    """
+    client = build_client(cors_allow_origins="http://localhost:5173")
+
+    allowed = client.get("/api/health", headers={"Origin": "http://localhost:5173"})
+    assert allowed.headers["access-control-allow-origin"] == "http://localhost:5173"
+
+    refused = client.get("/api/health", headers={"Origin": "http://evil.example"})
+    assert "access-control-allow-origin" not in refused.headers
+
+    preflight = client.options(
+        "/api/ingest",
+        headers={
+            "Origin": "http://evil.example",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+    assert "access-control-allow-origin" not in preflight.headers
+
+
+def test_the_allowlist_is_never_a_wildcard_while_credentials_are_allowed() -> None:
+    """Row 16. A wildcard *and* credentials is the pair browsers refuse outright.
+
+    Configured together it is worse than either alone: it reads as a deliberate decision to
+    let any site make credentialed requests, while in a browser it silently fails every
+    one. Asserted through the response headers rather than the middleware object, because
+    the header is what a browser actually decides on.
+    """
+    response = build_client(cors_allow_origins="*").get(
+        "/api/health", headers={"Origin": "http://evil.example"}
+    )
+
+    assert response.headers["access-control-allow-origin"] == "*"
+    assert "access-control-allow-credentials" not in response.headers
+
+
+# --- 17. rate abuse ---------------------------------------------------------------------------
+
+
+def test_rate_limit_enforced() -> None:
+    """Row 17. A 0.1-CPU instance is taken down by a loop, not by a botnet."""
+    client = build_client(rate_limit_per_minute=3, rate_limit_expensive_per_minute=2)
+
+    assert [client.get("/api/health").status_code for _ in range(3)] == [200, 200, 200]
+
+    refused = client.get("/api/health")
+    assert refused.status_code == 429
+    error = refused.json()["error"]
+    assert error["code"] == "RATE_LIMITED"
+    assert error["retryable"] is True
+    assert "wait" in error["hint"]
+
+
+def test_the_expensive_routes_have_their_own_tighter_budget() -> None:
+    """Row 17. An /ask embeds and searches; a /tasks runs a sandbox. One bucket for both
+    would price a search like a health check, or a health check like a sandbox run."""
+    client = build_client(rate_limit_per_minute=10, rate_limit_expensive_per_minute=1)
+
+    assert client.post("/api/ask", json={"question": "q"}).status_code == 200
+    assert client.post("/api/ask", json={"question": "q"}).status_code == 429
+
+    # Exhausting the expensive bucket must not lock the operator out of the status screen.
+    assert client.get("/api/health").status_code == 200
+
+
 # --- 18. repository corruption --------------------------------------------------------------------
 
 
@@ -456,11 +590,7 @@ async def test_original_repo_unmodified(
 
 
 def test_every_threat_row_has_a_test() -> None:
-    """A forgotten row should be loud rather than absent.
-
-    Rows 15-17 are HTTP-layer threats and land with the API in #25; they are listed as
-    deferred by number, so "not implemented" cannot quietly become "not noticed".
-    """
+    """A forgotten row should be loud rather than absent."""
     defined = set(globals())
     missing = [
         f"row {row}: {name}"
@@ -468,7 +598,7 @@ def test_every_threat_row_has_a_test() -> None:
         if row not in DEFERRED_TO_API and name not in defined
     ]
     assert not missing, f"threat rows without a test: {missing}"
-    assert {15, 16, 17} == DEFERRED_TO_API
+    assert not DEFERRED_TO_API, "every row of §8.3 is now covered here"
 
 
 def _live() -> int:

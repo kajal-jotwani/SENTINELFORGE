@@ -194,6 +194,53 @@ def test_an_already_guarded_function_is_left_alone() -> None:
     assert DeterministicProvider.guard_patch(patched, "average_word_length") is None
 
 
+def test_a_guard_on_a_sibling_function_does_not_count_as_this_one() -> None:
+    """ "Already guarded" is a question about one function, not about the file.
+
+    Every function in a module that follows the policy takes the same argument name and
+    guards it the same way, so a whole-file search finds a guard in a *sibling* and
+    concludes there is nothing to do — declining exactly the module the agent is for.
+    """
+    module = (
+        "def word_count(text):\n"
+        "    if not text.strip():\n"
+        "        raise ValueError('text must not be empty')\n"
+        "    return len(text.split())\n"
+        "\n\n"
+        "def average_word_length(text):\n"
+        "    words = text.split()\n"
+        "    return sum(len(w) for w in words) / len(words)\n"
+    )
+    patched = DeterministicProvider.guard_patch(module, "average_word_length")
+
+    assert patched is not None, "a guarded sibling made the target look already guarded"
+    assert patched.count("if not text") == 2
+
+
+def test_the_shipped_demo_repository_is_actually_patchable() -> None:
+    """The workflow the assessment is graded on runs against this exact file.
+
+    Every other test here uses a one-function snippet, which is the shape that hides a
+    whole-file assumption. This is the file the demo runs on.
+    """
+    import pathlib
+
+    source = (
+        pathlib.Path(__file__).resolve().parent.parent
+        / "sample_data"
+        / "repo"
+        / "textstats"
+        / "analyze.py"
+    ).read_text()
+
+    patched = DeterministicProvider.guard_patch(source, "average_word_length")
+    assert patched is not None, "the demo task cannot produce a patch"
+
+    import ast
+
+    ast.parse(patched)
+
+
 def test_a_missing_function_returns_nothing_rather_than_guessing() -> None:
     assert DeterministicProvider.guard_patch(ANALYZE, "not_a_function") is None
 

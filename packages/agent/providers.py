@@ -304,7 +304,11 @@ class DeterministicProvider:
             return None
 
         argument = target.args.args[0].arg
-        if re.search(rf"if not {re.escape(argument)}\b", source):
+        # Scoped to this function, not the file. Sibling functions in a module that follows
+        # the policy guard the same argument name the same way, so searching the whole
+        # source finds their guard and declines to patch the one that is missing it.
+        body = ast.get_source_segment(source, target) or ""
+        if re.search(rf"if not {re.escape(argument)}\b", body):
             return None
 
         lines = source.splitlines(keepends=True)

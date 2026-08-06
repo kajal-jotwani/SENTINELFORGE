@@ -1,19 +1,12 @@
-"""The API's MCP client session.
+"""The API's MCP client session: `python -m packages.mcp_server` over stdio.
 
-This is the architectural claim: the API does not own retrieval, patching or execution. It
-spawns `python -m packages.mcp_server` as a child process and talks to it over stdio using
-the official SDK. A test walks the AST of this package and fails the build if any module
-here imports `packages.rag`, `packages.sandbox` or `packages.agent`, so the boundary is
-continuously verified rather than asserted in a README.
+Two consequences of stdio shape this module:
 
-Two consequences of stdio that shape this module:
-
-- stdio is a single duplex stream, so concurrent use interleaves frames and corrupts the
-  session. Every call is serialised behind one lock. On a 0.1-CPU instance that is the
-  correct behaviour anyway.
+- It is a single duplex stream, so concurrent use interleaves frames and corrupts the
+  session. Every call is serialised behind one lock, which on a 0.1-CPU instance is the
+  right behaviour anyway.
 - The child is a process, so it can die. When it does, calls fail with a structured
-  `MCP_UNAVAILABLE` and the next call reconnects with backoff. Health reports `degraded`;
-  it never reports healthy while the boundary is down.
+  `MCP_UNAVAILABLE` and the next call reconnects with backoff.
 """
 
 import asyncio
@@ -23,12 +16,15 @@ import logging
 import sys
 from dataclasses import dataclass, field
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, Self, cast
 
 from mcp import ClientSession
-from mcp.client.stdio import StdioServerParameters, stdio_client
+from mcp.client.stdio import StdioServerParameters, get_default_environment, stdio_client
+from mcp.types import RequestParamsMeta
 
+from packages.core.config import Settings, get_settings
 from packages.core.errors import McpUnavailableError, SentinelError, error_from_envelope
+from packages.core.logging import REQUEST_ID_META_KEY, get_request_id
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +32,12 @@ logger = logging.getLogger(__name__)
 # before it can answer, and failing a request because the boundary was slow rather than
 # broken is the wrong trade.
 CONNECT_TIMEOUT_S = 90.0
-CALL_TIMEOUT_S = 120.0
+# Above every tool's own budget (`run_task` is 180 s). Below it, a long task trips the
+# client timeout, the transport handler tears down a healthy child mid-run, and the retry
+# loop starts the whole agent loop again — three runs and a misleading MCP_UNAVAILABLE for
+# what was really a timeout.
+CALL_TIMEOUT_S = 240.0
+PROBE_TIMEOUT_S = 5.0
 BACKOFF_SECONDS = (0.0, 0.5, 2.0)
 
 
@@ -50,11 +51,19 @@ class ToolDescription:
 class McpClient:
     """Owns one session for the process lifetime. Not safe to use before `start()`."""
 
-    def __init__(self, python: str | None = None, cwd: str | None = None) -> None:
+    def __init__(
+        self,
+        python: str | None = None,
+        cwd: str | None = None,
+        settings: Settings | None = None,
+    ) -> None:
+        # See `Settings.child_environment`: without it the SDK hands the child four
+        # variables and it runs the whole deployment on defaults.
         self._params = StdioServerParameters(
             command=python or sys.executable,
             args=["-m", "packages.mcp_server"],
             cwd=cwd,
+            env=get_default_environment() | (settings or get_settings()).child_environment(),
         )
         self._lock = asyncio.Lock()
         self._session: ClientSession | None = None
@@ -137,6 +146,34 @@ class McpClient:
     def last_error(self) -> str | None:
         return self._last_error
 
+    async def probe(self, timeout: float = PROBE_TIMEOUT_S) -> bool:
+        """Ask the server whether it is there, rather than reading a flag.
+
+        `connected` is `self._session is not None`, and nothing sets it to None when the
+        child dies — only a failed call does. A health check built on it therefore answers
+        `ok` forever after the process is gone, which is the one thing §6.3 says this must
+        never do.
+        """
+        if self._lock.locked():
+            # Calls are serialised on one lock, so probing during a 3-minute task would
+            # queue behind it and time out on a boundary that is demonstrably working.
+            return self._session is not None
+        if self._session is None:
+            return False
+
+        async with self._lock:
+            try:
+                async with asyncio.timeout(timeout):
+                    await self._call_locked("ping", {})
+            except Exception as exc:
+                # Deliberately not `call()`: that reconnects, so the probe would report `ok`
+                # for a server it had just restarted, after blocking the health check on a
+                # cold start. Dropping the session leaves the next real call to reconnect.
+                self._last_error = f"{type(exc).__name__}: {exc}"
+                await self._teardown_locked()
+                return False
+        return True
+
     # --- calls --------------------------------------------------------------------
 
     async def call(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -181,8 +218,14 @@ class McpClient:
                 "no MCP session", hint="the client is not started; this is a server defect"
             )
 
+        # `RequestParamsMeta` is a TypedDict with `extra_items=Any`, and a namespaced key
+        # cannot be spelled as a literal, so the mapping is built and cast here.
+        request_id = get_request_id()
+        meta: RequestParamsMeta | None = None
+        if request_id:
+            meta = cast("RequestParamsMeta", {REQUEST_ID_META_KEY: request_id})
         async with asyncio.timeout(CALL_TIMEOUT_S):
-            result = await session.call_tool(name, arguments or {})
+            result = await session.call_tool(name, arguments or {}, meta=meta)
 
         payload = result.structured_content
         if payload is None and result.content:
