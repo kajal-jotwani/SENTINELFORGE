@@ -19,6 +19,7 @@ def test_api_envelope_shape() -> None:
             "code": "POLICY_VIOLATION",
             "message": "command not permitted",
             "hint": "use one of: python, pytest, ls, cat",
+            "retryable": False,
             "request_id": "req-123",
         }
     }

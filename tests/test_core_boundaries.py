@@ -21,15 +21,32 @@ def _python_sources(*roots: str) -> list[Path]:
     return files
 
 
+def _os_bindings(tree: ast.AST) -> set[str]:
+    """Every name `os` is reachable under, so `import os as _os` cannot slip past."""
+    bindings = {"os"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "os":
+                    bindings.add(alias.asname or "os")
+    return bindings
+
+
 def _reads_environment(tree: ast.AST) -> list[str]:
-    """Find os.environ / os.getenv style access, including `from os import getenv`."""
+    """Find os.environ / os.getenv access, including aliased and from-imports.
+
+    This catches accidental use, not a determined bypass: getattr(os, "environ") and
+    importlib still get through. The guarantee it provides is that adding an env read
+    during a deadline is noisy rather than silent.
+    """
     offences: list[str] = []
+    bindings = _os_bindings(tree)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr in ENV_ACCESSORS:
             value = node.value
-            if isinstance(value, ast.Name) and value.id == "os":
-                offences.append(f"os.{node.attr} at line {node.lineno}")
+            if isinstance(value, ast.Name) and value.id in bindings:
+                offences.append(f"{value.id}.{node.attr} at line {node.lineno}")
         elif isinstance(node, ast.ImportFrom) and node.module == "os":
             for alias in node.names:
                 if alias.name in ENV_ACCESSORS:
@@ -50,8 +67,27 @@ def test_environment_is_read_only_in_config(path: Path) -> None:
     )
 
 
-def test_the_boundary_check_actually_detects_a_violation() -> None:
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import os\nk = os.environ['SECRET']\n",
+        "import os as _os\nk = _os.environ['SECRET']\n",
+        "import os as _os\nk = _os.getenv('SECRET')\n",
+        "from os import getenv\nk = getenv('SECRET')\n",
+        "from os import environ as e\nk = e['SECRET']\n",
+    ],
+)
+def test_the_boundary_check_detects_violations(source: str) -> None:
     """Negative control: a check that cannot fail proves nothing."""
-    assert _reads_environment(ast.parse("import os\nk = os.environ['SECRET']\n"))
-    assert _reads_environment(ast.parse("from os import getenv\nk = getenv('SECRET')\n"))
-    assert not _reads_environment(ast.parse("import os\np = os.path.join('a', 'b')\n"))
+    assert _reads_environment(ast.parse(source))
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import os\np = os.path.join('a', 'b')\n",
+        "class C:\n    environ = 1\nk = C.environ\n",
+    ],
+)
+def test_the_boundary_check_does_not_false_positive(source: str) -> None:
+    assert not _reads_environment(ast.parse(source))

@@ -46,6 +46,7 @@ class SentinelError(Exception):
                 "code": self.code.value,
                 "message": self.message,
                 "hint": self.hint,
+                "retryable": self.retryable,
                 "request_id": request_id,
             }
         }

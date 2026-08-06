@@ -3,6 +3,10 @@ from pydantic import ValidationError
 
 from packages.core.config import Provider, Settings
 
+# Deliberately not shaped like a real Groq key: tests/test_repo_structure.py scans tracked
+# files for credential patterns, and a realistic-looking fixture trips it.
+FAKE_KEY = "redaction-probe-value"
+
 
 def _settings(**overrides: object) -> Settings:
     """Build settings from explicit values, ignoring any .env on the developer's machine."""
@@ -41,11 +45,11 @@ def test_api_keys_are_not_exposed_by_repr() -> None:
     settings = _settings(
         offline=False,
         default_provider=Provider.GROQ,
-        groq_api_key="gsk_thisisnotarealkeyatall000000",
+        groq_api_key=FAKE_KEY,
     )
-    assert "gsk_thisisnotarealkeyatall000000" not in repr(settings)
-    assert "gsk_thisisnotarealkeyatall000000" not in str(settings.model_dump())
-    assert settings.groq_api_key.get_secret_value() == "gsk_thisisnotarealkeyatall000000"
+    assert FAKE_KEY not in repr(settings)
+    assert FAKE_KEY not in str(settings.model_dump())
+    assert settings.groq_api_key.get_secret_value() == FAKE_KEY
 
 
 def test_cors_origins_parsed_from_comma_list() -> None:
