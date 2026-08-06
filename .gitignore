@@ -22,5 +22,8 @@ dist/
 # Claude Code personal overrides (settings.json is committed)
 .claude/settings.local.json
 
+# Context handoff for other chat sessions; not part of the submission
+HANDOFF.md
+
 # OS
 .DS_Store
