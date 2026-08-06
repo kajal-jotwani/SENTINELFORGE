@@ -74,6 +74,10 @@ class Settings(BaseSettings):
     sandbox_max_output_bytes: int = Field(default=262_144, gt=0)
     sandbox_max_concurrent: int = Field(default=1, gt=0)
     sandbox_allow_network: bool = False
+    # RLIMIT_NPROC does not apply to root, so a sandbox running as root has no fork-bomb
+    # control. 65534 is nobody/nogroup. Ignored when the server is already unprivileged.
+    sandbox_uid: int = 65534
+    sandbox_gid: int = 65534
 
     approval_ttl_seconds: int = Field(default=600, gt=0)
 
