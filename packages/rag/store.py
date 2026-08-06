@@ -82,7 +82,31 @@ CREATE TABLE IF NOT EXISTS vectors (
   vec      BLOB NOT NULL
 );
 
+-- Consent and the record of what was done with it. Both live in the same database as the
+-- index so an approval and the write it authorised commit or roll back together.
+CREATE TABLE IF NOT EXISTS approvals (
+  token          TEXT PRIMARY KEY,
+  task_id        TEXT NOT NULL,
+  action         TEXT NOT NULL,
+  subject_sha256 TEXT NOT NULL,
+  created_at     TEXT NOT NULL,
+  expires_at     TEXT NOT NULL,
+  consumed_at    TEXT
+);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+  event_id   TEXT PRIMARY KEY,
+  ts         TEXT NOT NULL,
+  request_id TEXT,
+  task_id    TEXT,
+  kind       TEXT NOT NULL,
+  severity   TEXT NOT NULL,
+  payload    TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_doc_chunks_chunk ON doc_chunks(chunk_id);
+CREATE INDEX IF NOT EXISTS idx_approvals_task ON approvals(task_id);
+CREATE INDEX IF NOT EXISTS idx_audit_task ON audit_events(task_id);
 CREATE INDEX IF NOT EXISTS idx_documents_collection ON documents(collection);
 """
 
