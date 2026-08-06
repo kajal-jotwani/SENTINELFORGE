@@ -39,6 +39,10 @@ select = ["E", "F", "I", "B", "UP", "N", "SIM", "RUF", "S"]
 # The rules that matter for invariant #2 are S602/S604/S605 (shell=True), which stay enabled.
 ignore = ["S603"]
 
+[tool.ruff.lint.isort]
+# `api_harness` is a test helper module in tests/, not a dependency.
+known-first-party = ["api_harness", "packages", "services"]
+
 [tool.ruff.lint.per-file-ignores]
 # assert is the point of a test; and `with raises(X):` wrapping `with ctx():` reads better
 # than one combined line when the assertion is about what the inner block does.

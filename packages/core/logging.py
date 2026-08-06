@@ -14,6 +14,10 @@ from typing import Any
 
 _request_id: ContextVar[str | None] = ContextVar("request_id", default=None)
 
+# The key the id travels under in an MCP request's `_meta`. It lives here because it is the
+# one name both sides must agree on, and the API may not import the server module.
+REQUEST_ID_META_KEY = "sentinelforge/request_id"
+
 _RESERVED = frozenset(
     logging.LogRecord("", 0, "", 0, "", None, None).__dict__.keys()
     | {"message", "asctime", "taskName"}

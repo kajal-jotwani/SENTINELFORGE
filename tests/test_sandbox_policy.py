@@ -93,6 +93,57 @@ def test_python_dash_c_is_allowed_but_needs_approval() -> None:
     assert classify(["python", "-m", "pytest"]) is RiskClass.SAFE
 
 
+@pytest.mark.parametrize(
+    "module", ["timeit", "pdb", "http.server", "venv", "base64", "site", "zipapp"]
+)
+def test_a_module_that_can_express_anything_needs_approval_too(module: str) -> None:
+    """Gating `-c` and not `-m` gates the spelling, not the capability.
+
+    `python -m timeit -s '<any statement>' pass` executes the setup statement, so it is `-c`
+    by another name. Measured, not assumed: it ran `subprocess.run(['id'])` through a
+    `RiskClass.SAFE` classification before this allowlist existed.
+    """
+    assert classify(["python", "-m", module, "-s", "import os"]) is RiskClass.HIGH_RISK
+
+
+def test_the_module_the_workflow_needs_is_still_free() -> None:
+    """A control that stops the agent running its own tests is not a control worth having."""
+    assert classify(["python", "-m", "pytest", "-q"]) is RiskClass.SAFE
+    assert classify(["python", "-m", "unittest"]) is RiskClass.SAFE
+    assert classify(["python", "-mpytest"]) is RiskClass.SAFE, "the joined spelling too"
+    assert classify(["python", "-mtimeit"]) is RiskClass.HIGH_RISK
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["cat", "/proc/self/environ"],
+        ["cat", "/etc/passwd"],
+        ["cat", "../../../etc/shadow"],
+        ["ls", "/"],
+        ["ls", "-la", "/proc"],
+    ],
+)
+def test_reading_outside_the_workspace_is_refused(argv: list[str]) -> None:
+    """`ls` and `cat` are there to make a failed run diagnosable, not to read the host.
+
+    `/proc/<parent>/environ` holds the MCP server's own environment — the provider key
+    included — which is exactly what the child's environment allowlist exists to withhold.
+    A file-read primitive next to it would make that allowlist decorative.
+    """
+    assert classify(argv) is RiskClass.DENIED
+    with pytest.raises(PolicyViolationError) as excinfo:
+        check_command(argv)
+    assert "workspace" in excinfo.value.message
+
+
+@pytest.mark.parametrize(
+    "argv", [["cat", "README.md"], ["ls"], ["ls", "-la"], ["cat", "textstats/analyze.py"]]
+)
+def test_reading_inside_the_workspace_is_still_permitted(argv: list[str]) -> None:
+    assert classify(argv) is RiskClass.SAFE
+
+
 def test_no_network_binary_is_reachable() -> None:
     """Half of the network control: the other half is the injected socket block."""
     for binary in ("curl", "wget", "nc", "ncat", "ssh", "scp", "ftp", "telnet"):

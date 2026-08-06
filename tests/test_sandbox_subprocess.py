@@ -29,8 +29,12 @@ from packages.sandbox.backends.subprocess_backend import (
 from packages.sandbox.policy import Limits
 from packages.sandbox.workspace import Workspace
 
+# Generous on the wall clock. Most tests here are about a control that fires on its own —
+# the memory limit, the output cap, the file-size limit — and a tight timeout on a loaded
+# machine ends the run before that control fires, so the test measures the host instead.
+# `strict_backend` is for the three that are about the clock itself.
 FAST = Limits(
-    wall_timeout_s=8,
+    wall_timeout_s=60,
     cpu_seconds=3,
     memory_mb=192,
     max_processes=48,
@@ -72,6 +76,20 @@ def backend() -> SubprocessBackend:
     return SubprocessBackend(FAST)
 
 
+STRICT = FAST.model_copy(update={"wall_timeout_s": 8})
+
+
+@pytest.fixture
+def strict_backend() -> SubprocessBackend:
+    """For runaways: a fork bomb, a spin and a hang all need the clock to be the control.
+
+    The privilege drop comes with it, because RLIMIT_NPROC does not apply to root — without
+    it the fork bomb runs until the timeout and leaves the host's process table exhausted
+    for whatever runs next.
+    """
+    return SubprocessBackend(STRICT, drop_privileges_to=(65534, 65534))
+
+
 async def run(backend: SubprocessBackend, workspace: Workspace, script: str) -> SandboxResult:
     return await backend.run([sys.executable, script], workspace.path)
 
@@ -106,10 +124,12 @@ async def test_only_ran_passed_can_claim_a_pass() -> None:
 # --- resource limits, against real bombs ----------------------------------------------------
 
 
-async def test_a_fork_bomb_is_contained(backend: SubprocessBackend, workspace: Workspace) -> None:
+async def test_a_fork_bomb_is_contained(
+    strict_backend: SubprocessBackend, workspace: Workspace
+) -> None:
     """Containment means the host is unchanged when it is over, not that a status matched."""
     before = _live_processes()
-    result = await run(backend, workspace, "forkbomb.py")
+    result = await run(strict_backend, workspace, "forkbomb.py")
 
     assert result.status in {
         ExecutionStatus.KILLED,
@@ -160,13 +180,15 @@ async def test_a_memory_bomb_fails_inside_the_child(
     assert "allocated" not in result.stdout
 
 
-async def test_a_cpu_spin_is_killed(backend: SubprocessBackend, workspace: Workspace) -> None:
+async def test_a_cpu_spin_is_killed(
+    strict_backend: SubprocessBackend, workspace: Workspace
+) -> None:
     started = time.monotonic()
-    result = await run(backend, workspace, "spin.py")
+    result = await run(strict_backend, workspace, "spin.py")
     elapsed = time.monotonic() - started
 
     assert result.status in {ExecutionStatus.KILLED, ExecutionStatus.TIMEOUT}
-    assert elapsed < FAST.wall_timeout_s + 5
+    assert elapsed < STRICT.wall_timeout_s + 5
 
 
 async def test_a_file_size_limit_stops_a_disk_filler(
@@ -206,15 +228,41 @@ async def test_a_stderr_flood_is_capped_too(
 
 
 async def test_output_captured_before_a_timeout_is_reported(
-    backend: SubprocessBackend, workspace: Workspace
+    strict_backend: SubprocessBackend, workspace: Workspace
 ) -> None:
     """ "Report partial failures": the logs from a run that hung are the useful ones."""
-    result = await run(backend, workspace, "partial.py")
+    result = await run(strict_backend, workspace, "partial.py")
     assert result.status is ExecutionStatus.TIMEOUT
     assert "progress before the hang" in result.stdout
 
 
 # --- environment ------------------------------------------------------------------------------
+
+
+async def test_python_means_the_interpreter_this_server_runs_on(
+    backend: SubprocessBackend, workspace: Workspace
+) -> None:
+    """Otherwise "run the tests" is a report about the host's PATH, not about the patch.
+
+    The child's environment is a fixed allowlist, so a bare `python` resolves to the system
+    interpreter — which has none of the project's dependencies. The agent's execute step
+    runs `python -m pytest`, and against the wrong interpreter that is `ran_failed` with
+    `No module named pytest`: a red result that says nothing about the change under review.
+    """
+    result = await backend.run(["python", "-m", "pytest", "--version"], workspace.path)
+
+    assert result.status is ExecutionStatus.RAN_PASSED, result.stderr
+    assert "pytest" in (result.stdout + result.stderr)
+
+
+def test_resolving_the_interpreter_cannot_introduce_a_new_program() -> None:
+    """It runs after the allowlist check, so it must only ever rewrite `python` itself."""
+    from packages.sandbox.backends.subprocess_backend import resolve_interpreter
+
+    assert resolve_interpreter("python") == sys.executable
+    assert resolve_interpreter("python3") == sys.executable
+    for untouched in ("pytest", "node", "ls", "cat", "pythonic-tool"):
+        assert resolve_interpreter(untouched) == untouched
 
 
 async def test_no_secret_from_the_parent_reaches_the_child(

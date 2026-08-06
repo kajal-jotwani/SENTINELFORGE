@@ -28,6 +28,17 @@ from packages.core.errors import PolicyViolationError
 # no nc, and no shell to compose them with.
 ALLOWED_COMMANDS = frozenset({"python", "python3", "pytest", "node", "ls", "cat"})
 
+# `python -m X` runs X's `__main__`, and several stdlib modules take arbitrary source on the
+# command line — `timeit -s`, `pdb`, `http.server`, `venv`. Allowing `-m` unconditionally
+# while gating `-c` gates the spelling rather than the capability.
+ALLOWED_MODULES = frozenset({"pytest", "unittest"})
+
+# `ls` and `cat` exist to make a failed run diagnosable from inside the workspace. Given a
+# host path they are a file-read primitive instead — `/proc/<parent>/environ` is where the
+# server's own environment lives, which is the one thing the environment allowlist is there
+# to keep out of the child.
+READ_ONLY_COMMANDS = frozenset({"ls", "cat"})
+
 # Extensions a patch may create or modify inside the workspace. A patch that writes a .so,
 # a .pth or a dotfile is not a code change, whatever it claims to be.
 WRITABLE_SUFFIXES = frozenset(
@@ -91,7 +102,35 @@ def classify(argv: list[str]) -> RiskClass:
     if program.startswith("python") and "-c" in argv[1:]:
         return RiskClass.HIGH_RISK
 
+    if program.startswith("python") and (module := _module_argument(argv)) is not None:
+        return RiskClass.SAFE if module in ALLOWED_MODULES else RiskClass.HIGH_RISK
+
+    if program in READ_ONLY_COMMANDS and any(_escapes_workspace(arg) for arg in argv[1:]):
+        return RiskClass.DENIED
+
     return RiskClass.SAFE
+
+
+def _module_argument(argv: list[str]) -> str | None:
+    """The module name in `python -m NAME`, or None if there is no `-m`."""
+    for index, argument in enumerate(argv[1:], start=1):
+        if argument == "-m":
+            return argv[index + 1] if index + 1 < len(argv) else ""
+        if argument.startswith("-m") and len(argument) > 2:
+            return argument[2:]
+    return None
+
+
+def _escapes_workspace(argument: str) -> bool:
+    """A path argument that could name something outside the workspace.
+
+    Options are left alone; the child's cwd is the workspace, so a relative path with no
+    `..` cannot leave it.
+    """
+    if argument.startswith("-"):
+        return False
+    path = PurePosixPath(argument)
+    return path.is_absolute() or ".." in path.parts
 
 
 def check_command(argv: list[str]) -> RiskClass:
@@ -101,13 +140,19 @@ def check_command(argv: list[str]) -> RiskClass:
     the real options are rather than that its guess failed.
     """
     risk = classify(argv)
-    if risk is RiskClass.DENIED:
-        attempted = PurePosixPath(argv[0]).name if argv else "(empty)"
+    if risk is not RiskClass.DENIED:
+        return risk
+
+    attempted = PurePosixPath(argv[0]).name if argv else "(empty)"
+    if attempted in READ_ONLY_COMMANDS:
         raise PolicyViolationError(
-            f"command {attempted!r} is not on the sandbox allowlist",
-            hint=f"allowed commands are {', '.join(sorted(ALLOWED_COMMANDS))}",
+            f"{attempted} may only read paths inside the workspace",
+            hint="pass a path relative to the repository root, with no '..'",
         )
-    return risk
+    raise PolicyViolationError(
+        f"command {attempted!r} is not on the sandbox allowlist",
+        hint=f"allowed commands are {', '.join(sorted(ALLOWED_COMMANDS))}",
+    )
 
 
 def check_writable(relative_path: str) -> None:

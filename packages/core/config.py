@@ -24,6 +24,9 @@ class Provider(StrEnum):
 
 EXTERNAL_PROVIDERS = frozenset({Provider.GROQ, Provider.ANTHROPIC})
 
+# Settings the MCP server has no use for. Everything else crosses to the child.
+CHILD_ENVIRONMENT_EXCLUDED = frozenset({"api_token", "api_host", "api_port", "cors_allow_origins"})
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -101,6 +104,40 @@ class Settings(BaseSettings):
                 "text to a third party"
             )
         return value
+
+    def child_environment(self) -> dict[str, str]:
+        """This configuration as environment variables, for the spawned MCP server.
+
+        The SDK hands a spawned child a filtered environment — HOME, PATH, SHELL, TERM —
+        which is the right default for someone else's server and the wrong one for ours:
+        the child is where retrieval, execution and provider calls happen, so a deployment
+        that sets DB_PATH or GROQ_API_KEY would find the process that needs them running on
+        defaults.
+
+        `API_TOKEN` is withheld because nothing behind the boundary authenticates HTTP
+        requests. It would otherwise sit in the child's `/proc/<pid>/environ` for no reason,
+        and the sandbox runs as a child of that process. The provider keys do have to cross;
+        the sandbox's own environment allowlist is what keeps them out of executed code.
+
+        Fields are read rather than enumerated so one added later is not forgotten — and a
+        field whose type does not survive the round trip raises here rather than silently
+        reverting the child to a default.
+        """
+        environment: dict[str, str] = {}
+        for name in type(self).model_fields:
+            if name in CHILD_ENVIRONMENT_EXCLUDED:
+                continue
+            value = getattr(self, name)
+            if isinstance(value, SecretStr):
+                environment[name.upper()] = value.get_secret_value()
+            elif isinstance(value, str | int | float | bool | StrEnum):
+                environment[name.upper()] = str(value)
+            else:
+                raise TypeError(
+                    f"{name} is a {type(value).__name__}, which does not round-trip through "
+                    "an environment variable; give it a scalar type or exclude it explicitly"
+                )
+        return environment
 
     @property
     def cors_origins(self) -> list[str]:
