@@ -36,6 +36,7 @@ class EventKind(StrEnum):
     APPROVAL_ISSUED = "approval_issued"
     APPROVAL_CONSUMED = "approval_consumed"
     APPROVAL_REFUSED = "approval_refused"
+    PATCH_PROPOSED = "patch_proposed"
     PATCH_APPLIED = "patch_applied"
     SECRET_DETECTED = "secret_detected"  # noqa: S105 — an event name, not a credential
 

@@ -374,3 +374,170 @@ async def inspect_repository(payload: InspectInput) -> InspectOutput:
                     return InspectOutput(mode="search", root=str(root), hits=hits, truncated=True)
 
     return InspectOutput(mode="search", root=str(root), hits=hits)
+
+
+# --- 4. propose_patch ------------------------------------------------------------------------
+
+
+class ProposeInput(StrictModel):
+    task: str = Field(min_length=1, max_length=2000)
+    unified_diff: str = Field(min_length=1, max_length=200_000)
+    rationale: str = Field(default="", max_length=4000)
+    target_files: list[str] = Field(default_factory=list, max_length=50)
+
+
+class ProposeOutput(Output):
+    patch_id: str
+    unified_diff: str
+    rationale: str
+    risk_notes: list[str]
+    touched_files: list[str]
+
+
+@tool(
+    "propose_patch",
+    description=(
+        "Validate a unified diff against the current repository and register it for review. "
+        "The diff is checked for path containment, for touching only its declared files, and "
+        "for applying cleanly to what is actually there. Nothing is written: the returned "
+        "patch_id is sha256 of the diff and is what an approval token binds to."
+    ),
+    timeout_s=120.0,
+    input_model=ProposeInput,
+    output_model=ProposeOutput,
+)
+async def propose_patch(payload: ProposeInput) -> ProposeOutput:
+    from packages.agent.patching import validate
+
+    from .context import get_context
+
+    context = get_context()
+    if payload.target_files:
+        # Validated here as well as in the facade so an undeclared file is refused before
+        # anything is registered for a human to approve.
+        validate(
+            payload.unified_diff,
+            context.sandbox._read_repo_file,
+            declared_files=tuple(payload.target_files),
+        )
+
+    proposal = context.sandbox.propose(payload.unified_diff, payload.rationale or payload.task)
+    return ProposeOutput(
+        patch_id=proposal.patch_id,
+        unified_diff=proposal.unified_diff,
+        rationale=proposal.rationale,
+        risk_notes=proposal.risk_notes,
+        touched_files=proposal.touched_files,
+    )
+
+
+# --- 5. run_sandbox --------------------------------------------------------------------------
+
+
+class RunInput(StrictModel):
+    command: list[str] = Field(min_length=1, max_length=32)
+    patch_id: str | None = None
+    task_id: str | None = None
+    approval_token: str | None = None
+    allow_network: bool = False
+
+
+class LimitsOutput(Output):
+    wall_timeout_s: int
+    cpu_seconds: int
+    memory_mb: int
+    max_processes: int
+    max_output_bytes: int
+
+
+class RunOutput(Output):
+    status: str
+    exit_code: int | None
+    stdout: str
+    stderr: str
+    duration_ms: int
+    truncated: bool
+    violations: list[str]
+    limits: LimitsOutput
+    network: str
+    tests_passed: bool
+
+
+@tool(
+    "run_sandbox",
+    description=(
+        "Run a command in a hardened, disposable copy of the repository, optionally with a "
+        "proposed patch applied. The real repository is never opened for writing, so this "
+        "needs no approval. status is one of not_run, ran_failed, ran_passed, timeout, "
+        "killed — only ran_passed means the tests passed. Network is off and a command that "
+        "can execute arbitrary code requires an approval token."
+    ),
+    timeout_s=60.0,
+    input_model=RunInput,
+    output_model=RunOutput,
+)
+async def run_sandbox(payload: RunInput) -> RunOutput:
+    from .context import get_context
+
+    context = get_context()
+    result = await context.sandbox.run(
+        payload.command,
+        patch_id=payload.patch_id,
+        task_id=payload.task_id,
+        approval_token=payload.approval_token,
+        allow_network=payload.allow_network,
+    )
+    limits = context.sandbox.limits
+    return RunOutput(
+        status=result.status.value,
+        exit_code=result.exit_code,
+        stdout=result.stdout,
+        stderr=result.stderr,
+        duration_ms=result.duration_ms,
+        truncated=result.truncated,
+        violations=result.violations,
+        limits=LimitsOutput(
+            wall_timeout_s=limits.wall_timeout_s,
+            cpu_seconds=limits.cpu_seconds,
+            memory_mb=limits.memory_mb,
+            max_processes=limits.max_processes,
+            max_output_bytes=limits.max_output_bytes,
+        ),
+        network=result.network,
+        tests_passed=result.tests_passed,
+    )
+
+
+# --- 6. apply_patch --------------------------------------------------------------------------
+
+
+class ApplyInput(StrictModel):
+    patch_id: str = Field(min_length=1)
+    approval_token: str = Field(min_length=1, description="Required. Bound to sha256 of the diff.")
+    task_id: str | None = None
+
+
+class ApplyOutput(Output):
+    applied: bool
+    patch_id: str
+    files_written: list[str]
+
+
+@tool(
+    "apply_patch",
+    description=(
+        "Write a previously proposed patch to the real repository. approval_token is "
+        "REQUIRED and must have been issued by a human for this exact diff; it is "
+        "single-use and expires. This is the only tool that writes outside the sandbox."
+    ),
+    timeout_s=30.0,
+    input_model=ApplyInput,
+    output_model=ApplyOutput,
+)
+async def apply_patch(payload: ApplyInput) -> ApplyOutput:
+    from .context import get_context
+
+    written = get_context().sandbox.apply(
+        payload.patch_id, payload.approval_token, task_id=payload.task_id
+    )
+    return ApplyOutput(applied=True, patch_id=payload.patch_id, files_written=written)

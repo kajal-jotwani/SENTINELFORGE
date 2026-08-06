@@ -92,8 +92,8 @@ def test_the_server_process_never_imports_the_block() -> None:
 def test_every_socket_entry_point_is_covered() -> None:
     """socket.socket alone leaves create_connection and the getaddr* family reachable."""
     source = (Path(NETBLOCK_PATH) / "sitecustomize.py").read_text()
+    assert "socket.socket = _BlockedSocket" in source
     for entry in (
-        "socket.socket",
         "socket.create_connection",
         "socket.create_server",
         "socket.getaddrinfo",
