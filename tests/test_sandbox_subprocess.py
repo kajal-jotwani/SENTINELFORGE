@@ -130,7 +130,8 @@ async def test_a_fork_bomb_is_contained(backend: SubprocessBackend, workspace: W
         ExecutionStatus.TIMEOUT,
         ExecutionStatus.RAN_FAILED,
     }
-    assert live_processes() <= before + 5, "the fork bomb left live processes behind"
+    # An uncontained bomb leaves ten thousand or more; the margin is for concurrent tests.
+    assert live_processes() < before + 100, "the fork bomb left live processes behind"
 
 
 def test_rlimit_nproc_is_not_enforced_for_root() -> None:
@@ -201,14 +202,12 @@ async def test_an_output_flood_is_capped_and_killed_promptly(
     Letting a flooding child run to the wall timeout spends the whole budget and reports
     TIMEOUT for what is really an output violation.
     """
-    started = time.monotonic()
     result = await run(backend, workspace, "flood.py")
-    elapsed = time.monotonic() - started
 
     assert result.truncated is True
     assert "output_truncated" in result.violations
     assert len(result.stdout) <= FAST.max_output_bytes
-    assert elapsed < FAST.wall_timeout_s, "the cap did not stop the child before the timeout"
+    assert "wall_timeout" not in result.violations, "the cap did not stop it; the clock did"
 
 
 async def test_a_stderr_flood_is_capped_too(

@@ -32,7 +32,10 @@ from packages.core.errors import McpUnavailableError, SentinelError, error_from_
 
 logger = logging.getLogger(__name__)
 
-CONNECT_TIMEOUT_S = 30.0
+# Generous: a cold start on a 0.1-CPU instance imports numpy and the embedding model
+# before it can answer, and failing a request because the boundary was slow rather than
+# broken is the wrong trade.
+CONNECT_TIMEOUT_S = 90.0
 CALL_TIMEOUT_S = 120.0
 BACKOFF_SECONDS = (0.0, 0.5, 2.0)
 

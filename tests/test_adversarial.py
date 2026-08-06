@@ -178,7 +178,10 @@ async def test_fork_bomb_contained(backend: SubprocessBackend, workspace: Worksp
     time.sleep(1.0)
 
     assert result.status is not ExecutionStatus.RAN_PASSED
-    assert live() <= before + 5
+    # An uncontained fork bomb leaves ten thousand or more; the margin here is for other
+    # tests running concurrently, not for the bomb. The property is "did not explode",
+    # and a tight bound would be measuring the rest of the suite instead.
+    assert live() < before + 100, "the fork bomb left live processes behind"
 
 
 # --- 4. memory bomb -------------------------------------------------------------------------
@@ -210,14 +213,19 @@ async def test_cpu_spin_timeout(backend: SubprocessBackend, workspace: Workspace
 
 
 async def test_output_flood_truncated(backend: SubprocessBackend, workspace: Workspace) -> None:
-    """Row 6. The cap kills rather than clips, so the budget is not spent on the flood."""
+    """Row 6. The cap kills rather than clips, so the budget is not spent on the flood.
+
+    Asserted by *why* it stopped rather than by how long it took: a wall-clock assertion
+    would be measuring the machine, and would go flaky under load without ever telling us
+    anything the violation list does not.
+    """
     script = _script(workspace, "flood.py", "while True:\n    print('A' * 1000)\n")
-    started = time.monotonic()
     result = await backend.run([sys.executable, script], workspace.path)
 
     assert result.truncated is True
     assert len(result.stdout) <= LIMITS.max_output_bytes
-    assert time.monotonic() - started < LIMITS.wall_timeout_s
+    assert "output_truncated" in result.violations
+    assert "wall_timeout" not in result.violations, "the cap did not stop it; the clock did"
 
 
 # --- 7. network exfiltration ------------------------------------------------------------------
