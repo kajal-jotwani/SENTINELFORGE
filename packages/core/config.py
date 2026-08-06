@@ -9,8 +9,10 @@ from enum import StrEnum
 from functools import lru_cache
 from typing import Literal, Self
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0", "ollama"})  # noqa: S104
 
 
 class Provider(StrEnum):
@@ -55,6 +57,7 @@ class Settings(BaseSettings):
     embedding_backend: Literal["model2vec", "ollama"] = "model2vec"
     embedding_model: str = "minishlab/potion-base-8M"
     embedding_model_path: str = ""
+    ollama_embedding_model: str = "nomic-embed-text"
     retrieval_top_k: int = Field(default=6, gt=0, le=20)
     rrf_k: int = Field(default=60, gt=0)
 
@@ -72,6 +75,27 @@ class Settings(BaseSettings):
     sandbox_allow_network: bool = False
 
     approval_ttl_seconds: int = Field(default=600, gt=0)
+
+    @field_validator("ollama_base_url")
+    @classmethod
+    def _ollama_must_be_local(cls, value: str) -> str:
+        """Ollama is described as a local provider; this is what makes that true.
+
+        Without it, the embedding and completion paths both send document text wherever
+        this URL points, and the "no data leaves the machine" claim is one env var from
+        being false. `ollama` is allowed because compose.yaml addresses the sidecar by
+        service name on a private network.
+        """
+        from urllib.parse import urlparse
+
+        host = urlparse(value).hostname
+        if host not in LOOPBACK_HOSTS:
+            raise ValueError(
+                f"OLLAMA_BASE_URL must point at a loopback host, got {host!r}; "
+                "Ollama is a local provider and routing it off-box would send document "
+                "text to a third party"
+            )
+        return value
 
     @property
     def cors_origins(self) -> list[str]:

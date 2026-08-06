@@ -27,3 +27,6 @@ HANDOFF.md
 
 # OS
 .DS_Store
+
+# Embedding model, fetched at build time and baked into the image
+.models/
