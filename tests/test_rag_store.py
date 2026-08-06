@@ -18,20 +18,34 @@ def _unit(index: int) -> np.ndarray:
     return vector
 
 
-def _insert_chunk(store: Store, chunk_id: str, span: SourceSpan) -> None:
+DOC = "d0"
+
+
+def _insert_chunk(store: Store, chunk_id: str, span: SourceSpan, doc_id: str = DOC) -> None:
+    """Content on `chunks`, citation on `doc_chunks` — the schema's split."""
     with store.transaction() as conn:
         conn.execute(
-            "INSERT OR IGNORE INTO chunks (chunk_id, ordinal, text, token_count, "
-            "locator_kind, page, section, line_start, line_end, filename) "
-            "VALUES (?, 0, 'text', 1, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO documents (doc_id, collection, filename, media_type, "
+            "content_sha256, byte_size, ingested_at, injection_severity) "
+            "VALUES (?, 'docs', ?, 'text', 'x', 1, '2026-01-01T00:00:00+00:00', 'low')",
+            (doc_id, f"{doc_id}.txt"),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO chunks (chunk_id, text, token_count) VALUES (?, 'text', 1)",
+            (chunk_id,),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO doc_chunks (doc_id, chunk_id, ordinal, filename, "
+            "locator_kind, page, section, line_start, line_end) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?)",
             (
+                doc_id,
                 chunk_id,
+                span.filename,
                 span.locator.kind,
                 span.locator.page,
                 span.locator.section,
                 span.locator.line_start,
                 span.locator.line_end,
-                span.filename,
             ),
         )
 
@@ -135,10 +149,7 @@ def test_deleting_a_chunk_cascades_to_its_vector(store_db: str) -> None:
 def test_failed_transaction_leaves_no_partial_write(store_db: str) -> None:
     store = Store(store_db, dim=DIM)
     with pytest.raises(RuntimeError), store.transaction() as conn:
-        conn.execute(
-            "INSERT INTO chunks (chunk_id, ordinal, text, token_count, locator_kind, "
-            "filename) VALUES ('c9', 0, 't', 1, 'section', 'a.md')"
-        )
+        conn.execute("INSERT INTO chunks (chunk_id, text, token_count) VALUES ('c9', 't', 1)")
         raise RuntimeError("boom")
 
     assert store.chunk_count() == 0
@@ -247,11 +258,7 @@ def test_nested_transaction_rolls_back_as_one_unit(store_db: str) -> None:
     """Ingest is document + chunks + vectors; an inner commit would leave half of it."""
     store = Store(store_db, dim=DIM)
     with pytest.raises(RuntimeError), store.transaction() as conn:
-        conn.execute(
-            "INSERT INTO chunks (chunk_id, ordinal, text, token_count, locator_kind, "
-            "line_start, line_end, filename) "
-            "VALUES ('n1', 0, 't', 1, 'lines', 1, 2, 'a.py')"
-        )
+        conn.execute("INSERT INTO chunks (chunk_id, text, token_count) VALUES ('n1', 't', 1)")
         store.put_vectors([("n1", _unit(0))])
         raise RuntimeError("ingest failed halfway")
 
@@ -318,9 +325,7 @@ def test_insert_or_replace_on_chunks_would_discard_the_vector(store_db: str) -> 
 
     with store.transaction() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO chunks (chunk_id, ordinal, text, token_count, "
-            "locator_kind, line_start, line_end, filename) "
-            "VALUES ('c1', 0, 't', 1, 'lines', 1, 2, 'a.py')"
+            "INSERT OR REPLACE INTO chunks (chunk_id, text, token_count) VALUES ('c1', 't', 1)"
         )
     store.reload()
     assert store.snapshot()[1] == [], "REPLACE no longer cascades; update the schema comment"
@@ -328,9 +333,7 @@ def test_insert_or_replace_on_chunks_would_discard_the_vector(store_db: str) -> 
     store.put_vectors([("c1", _unit(0))])
     with store.transaction() as conn:
         conn.execute(
-            "INSERT OR IGNORE INTO chunks (chunk_id, ordinal, text, token_count, "
-            "locator_kind, line_start, line_end, filename) "
-            "VALUES ('c1', 0, 't', 1, 'lines', 1, 2, 'a.py')"
+            "INSERT OR IGNORE INTO chunks (chunk_id, text, token_count) VALUES ('c1', 't', 1)"
         )
     store.reload()
     assert store.snapshot()[1] == ["c1"]

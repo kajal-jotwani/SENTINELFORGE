@@ -44,28 +44,35 @@ CREATE TABLE IF NOT EXISTS documents (
   UNIQUE (collection, filename)
 );
 
+-- Only content-derived properties live here, because chunk_id IS the content hash and one
+-- row can be shared by many documents. Where the text appears is per-document, so it lives
+-- on doc_chunks instead — see the comment there.
+--
 -- Never write this table with INSERT OR REPLACE: with foreign keys on, REPLACE deletes the
 -- parent row first and cascades, discarding the chunk's vector and its document links.
--- Re-ingesting an unchanged chunk is INSERT OR IGNORE.
 CREATE TABLE IF NOT EXISTS chunks (
   chunk_id           TEXT PRIMARY KEY,
-  ordinal            INTEGER NOT NULL,
   text               TEXT NOT NULL,
   token_count        INTEGER NOT NULL,
-  locator_kind       TEXT NOT NULL,
-  page               INTEGER,
-  section            TEXT,
-  line_start         INTEGER,
-  line_end           INTEGER,
-  filename           TEXT NOT NULL,
   injection_score    REAL NOT NULL DEFAULT 0.0,
   injection_severity TEXT NOT NULL DEFAULT 'low',
   injection_rules    TEXT NOT NULL DEFAULT '[]'
 );
 
+-- The citation lives here, not on chunks. A chunk is identified by its content, so the same
+-- text shared by two files is one row — but "page 7 of handbook.pdf" is a fact about a
+-- document, not about the text. Storing it on the chunk made a shared chunk cite whichever
+-- document happened to index it first, and kept citing that document after it was deleted.
 CREATE TABLE IF NOT EXISTS doc_chunks (
-  doc_id   TEXT NOT NULL REFERENCES documents(doc_id) ON DELETE CASCADE,
-  chunk_id TEXT NOT NULL REFERENCES chunks(chunk_id) ON DELETE CASCADE,
+  doc_id       TEXT NOT NULL REFERENCES documents(doc_id) ON DELETE CASCADE,
+  chunk_id     TEXT NOT NULL REFERENCES chunks(chunk_id) ON DELETE CASCADE,
+  ordinal      INTEGER NOT NULL,
+  filename     TEXT NOT NULL,
+  locator_kind TEXT NOT NULL,
+  page         INTEGER,
+  section      TEXT,
+  line_start   INTEGER,
+  line_end     INTEGER,
   PRIMARY KEY (doc_id, chunk_id)
 );
 
@@ -131,6 +138,17 @@ class Store:
         return self._conn
 
     @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        """Hold the store lock across a multi-statement read-then-write.
+
+        Ingestion decides what to embed by reading which chunks already exist, then acts on
+        that decision. Without this, a delete landing in between leaves a chunk linked to a
+        document with no vector behind it — invisible to retrieval and permanent.
+        """
+        with self._lock:
+            yield
+
+    @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         """One place where a write either fully lands or does not land at all.
 
@@ -154,6 +172,16 @@ class Store:
             if outermost:
                 self._conn.execute("COMMIT")
                 self._resync()
+
+    def invalidate(self) -> None:
+        """Mark the matrix stale.
+
+        A caller that deletes chunks cascades away their vectors, so the matrix has to be
+        rebuilt — but not until the outermost transaction commits, or a rollback would
+        leave a matrix describing rows that no longer exist.
+        """
+        with self._lock:
+            self._dirty = True
 
     def _resync(self) -> None:
         if self._dirty:
@@ -237,10 +265,16 @@ class Store:
         return int(row["n"])
 
     def span_for(self, chunk_id: str) -> SourceSpan | None:
+        """A citation for this chunk from a document that still exists.
+
+        A shared chunk has one per referencing document; the lowest doc_id is picked so the
+        answer is stable, and the join means a deleted document can never be cited.
+        """
         with self._lock:
             row = self._conn.execute(
-                "SELECT filename, locator_kind, page, section, line_start, line_end "
-                "FROM chunks WHERE chunk_id = ?",
+                "SELECT dc.filename, dc.locator_kind, dc.page, dc.section, dc.line_start, "
+                "dc.line_end FROM doc_chunks dc JOIN documents d ON d.doc_id = dc.doc_id "
+                "WHERE dc.chunk_id = ? ORDER BY dc.doc_id LIMIT 1",
                 (chunk_id,),
             ).fetchone()
         return None if row is None else span_from_row(row)
