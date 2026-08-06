@@ -115,6 +115,8 @@ class Store:
         self._lock = threading.RLock()
         self._depth = 0
         self._dirty = False
+        self._generation = 0
+        self._changes_at_begin = 0
         # isolation_level=None puts the driver in autocommit so transaction() can issue an
         # explicit BEGIN IMMEDIATE. Under the default, DDL and reads escape the block.
         self._conn = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
@@ -159,6 +161,7 @@ class Store:
             outermost = self._depth == 0
             if outermost:
                 self._conn.execute("BEGIN IMMEDIATE")
+                self._changes_at_begin = self._conn.total_changes
             self._depth += 1
             try:
                 yield self._conn
@@ -171,6 +174,11 @@ class Store:
             self._depth -= 1
             if outermost:
                 self._conn.execute("COMMIT")
+                # Derived from the connection's own write counter rather than from a caller
+                # remembering to signal. A writer that changes chunk text without saying so
+                # would otherwise leave the lexical index permanently stale.
+                if self._conn.total_changes != self._changes_at_begin:
+                    self._generation += 1
                 self._resync()
 
     def invalidate(self) -> None:
@@ -241,6 +249,12 @@ class Store:
             matrix.setflags(write=False)
             self._chunk_ids = [str(row["chunk_id"]) for row in rows]
             self._matrix = matrix
+
+    @property
+    def generation(self) -> int:
+        """Bumped by any committed write, so a derived index knows when it is stale."""
+        with self._lock:
+            return self._generation
 
     def snapshot(self) -> tuple[Vectors, list[str]]:
         """The matrix and its row labels, read together.
