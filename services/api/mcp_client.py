@@ -1,0 +1,196 @@
+"""The API's MCP client session.
+
+This is the architectural claim: the API does not own retrieval, patching or execution. It
+spawns `python -m packages.mcp_server` as a child process and talks to it over stdio using
+the official SDK. A test walks the AST of this package and fails the build if any module
+here imports `packages.rag`, `packages.sandbox` or `packages.agent`, so the boundary is
+continuously verified rather than asserted in a README.
+
+Two consequences of stdio that shape this module:
+
+- stdio is a single duplex stream, so concurrent use interleaves frames and corrupts the
+  session. Every call is serialised behind one lock. On a 0.1-CPU instance that is the
+  correct behaviour anyway.
+- The child is a process, so it can die. When it does, calls fail with a structured
+  `MCP_UNAVAILABLE` and the next call reconnects with backoff. Health reports `degraded`;
+  it never reports healthy while the boundary is down.
+"""
+
+import asyncio
+import contextlib
+import json
+import logging
+import sys
+from dataclasses import dataclass, field
+from types import TracebackType
+from typing import Any, Self
+
+from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
+
+from packages.core.errors import McpUnavailableError, SentinelError, error_from_envelope
+
+logger = logging.getLogger(__name__)
+
+CONNECT_TIMEOUT_S = 30.0
+CALL_TIMEOUT_S = 120.0
+BACKOFF_SECONDS = (0.0, 0.5, 2.0)
+
+
+@dataclass
+class ToolDescription:
+    name: str
+    description: str
+    input_schema: dict[str, Any] = field(default_factory=dict)
+
+
+class McpClient:
+    """Owns one session for the process lifetime. Not safe to use before `start()`."""
+
+    def __init__(self, python: str | None = None, cwd: str | None = None) -> None:
+        self._params = StdioServerParameters(
+            command=python or sys.executable,
+            args=["-m", "packages.mcp_server"],
+            cwd=cwd,
+        )
+        self._lock = asyncio.Lock()
+        self._session: ClientSession | None = None
+        self._stack: contextlib.AsyncExitStack | None = None
+        self._tools: list[ToolDescription] = []
+        self._last_error: str | None = None
+
+    # --- lifecycle ----------------------------------------------------------------
+
+    async def start(self) -> None:
+        async with self._lock:
+            await self._connect_locked()
+
+    async def close(self) -> None:
+        async with self._lock:
+            await self._teardown_locked()
+
+    async def __aenter__(self) -> Self:
+        await self.start()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.close()
+
+    async def _connect_locked(self) -> None:
+        stack = contextlib.AsyncExitStack()
+        try:
+            async with asyncio.timeout(CONNECT_TIMEOUT_S):
+                read, write = await stack.enter_async_context(stdio_client(self._params))
+                session = await stack.enter_async_context(ClientSession(read, write))
+                await session.initialize()
+                listed = await session.list_tools()
+        except Exception as exc:
+            await stack.aclose()
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            raise McpUnavailableError(
+                "the MCP server did not start",
+                hint="check the server log; the API cannot serve core operations without it",
+                detail=self._last_error,
+            ) from exc
+
+        self._stack = stack
+        self._session = session
+        self._tools = [
+            ToolDescription(
+                name=tool.name,
+                description=tool.description or "",
+                input_schema=dict(tool.input_schema or {}),
+            )
+            for tool in listed.tools
+        ]
+        self._last_error = None
+        logger.info("mcp_connected", extra={"tools": [t.name for t in self._tools]})
+
+    async def _teardown_locked(self) -> None:
+        stack, self._stack = self._stack, None
+        self._session = None
+        if stack is not None:
+            # A child that already died makes close() raise; the session is going away
+            # either way and re-raising here would mask the original failure.
+            with contextlib.suppress(Exception):
+                await stack.aclose()
+
+    # --- state --------------------------------------------------------------------
+
+    @property
+    def connected(self) -> bool:
+        return self._session is not None
+
+    @property
+    def tools(self) -> list[ToolDescription]:
+        return list(self._tools)
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
+
+    # --- calls --------------------------------------------------------------------
+
+    async def call(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Invoke a tool. Reconnects once on a dead child; never hangs.
+
+        Raises `SentinelError` — either the one the tool returned, rebuilt from its
+        envelope, or `MCP_UNAVAILABLE` if the boundary itself is down.
+        """
+        async with self._lock:
+            for attempt, delay in enumerate(BACKOFF_SECONDS):
+                if delay:
+                    await asyncio.sleep(delay)
+                if self._session is None:
+                    try:
+                        await self._connect_locked()
+                    except McpUnavailableError:
+                        if attempt == len(BACKOFF_SECONDS) - 1:
+                            raise
+                        continue
+
+                try:
+                    return await self._call_locked(name, arguments)
+                except SentinelError:
+                    raise
+                except Exception as exc:
+                    # A transport failure means the child is gone. Drop the session so the
+                    # next attempt reconnects rather than writing into a closed pipe.
+                    logger.warning("mcp_call_failed", extra={"tool": name, "attempt": attempt})
+                    self._last_error = f"{type(exc).__name__}: {exc}"
+                    await self._teardown_locked()
+
+            raise McpUnavailableError(
+                f"the MCP server is unreachable, so {name} could not run",
+                hint="retry shortly; /api/health reports the boundary state",
+                detail=self._last_error,
+            )
+
+    async def _call_locked(self, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
+        session = self._session
+        if session is None:
+            raise McpUnavailableError(
+                "no MCP session", hint="the client is not started; this is a server defect"
+            )
+
+        async with asyncio.timeout(CALL_TIMEOUT_S):
+            result = await session.call_tool(name, arguments or {})
+
+        payload = result.structured_content
+        if payload is None and result.content:
+            first = result.content[0]
+            text = getattr(first, "text", None)
+            payload = json.loads(text) if text else None
+
+        if result.is_error:
+            # The tool already produced {code, message, hint, retryable}. Rebuilding the
+            # matching exception keeps one error vocabulary across the boundary instead of
+            # flattening every failure into 500.
+            raise error_from_envelope(payload or {}, fallback=f"{name} failed")
+
+        return payload or {}
