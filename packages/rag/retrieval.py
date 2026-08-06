@@ -48,6 +48,7 @@ class RetrievalResult(BaseModel):
     citation: str
     score: float
     injection_severity: Severity = Severity.LOW
+    quarantined: bool = False
 
 
 class Bm25Index:
@@ -131,8 +132,18 @@ class Retriever:
         return self._index
 
     def search(
-        self, query: str, k: int = 6, collection: str | None = None
+        self,
+        query: str,
+        k: int = 6,
+        collection: str | None = None,
+        include_quarantined: bool = False,
     ) -> list[RetrievalResult]:
+        """Retrieve, ranked and cited.
+
+        Quarantined chunks are excluded by default but can be requested, because the UI has
+        to be able to show the user *what* was blocked. Excluding them from the model prompt
+        and hiding them from the person are different decisions; §5.6 wants the first only.
+        """
         if not query.strip():
             return []
 
@@ -152,7 +163,10 @@ class Retriever:
 
             fused = reciprocal_rank_fusion([dense, lexical], self._rrf_k)
             ordered = _guarantee_top_hits(fused, [dense, lexical], k)
-            return self._hydrate(ordered[:k], collection)
+            results = self._hydrate(ordered, collection)
+            if not include_quarantined:
+                results = [result for result in results if not result.quarantined]
+            return results[:k]
 
     def _dense(self, query: str, limit: int, allowed: set[str] | None = None) -> list[str]:
         matrix, chunk_ids = self._store.snapshot()
@@ -207,6 +221,7 @@ class Retriever:
             if row is None:
                 continue
             span = span_from_row(row)
+            severity = Severity(str(row["injection_severity"]))
             results.append(
                 RetrievalResult(
                     chunk_id=chunk_id,
@@ -214,7 +229,8 @@ class Retriever:
                     span=span,
                     citation=span.render(),
                     score=round(float(score), 6),
-                    injection_severity=Severity(str(row["injection_severity"])),
+                    injection_severity=severity,
+                    quarantined=severity is Severity.HIGH,
                 )
             )
         return results

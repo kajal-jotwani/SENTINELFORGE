@@ -230,11 +230,17 @@ def test_results_report_the_stored_injection_severity(corpus: Retriever) -> None
             "UPDATE chunks SET injection_severity = 'high' WHERE chunk_id = ?", (chunk_id,)
         )
 
-    matching = [
-        r for r in corpus.search("memory limit worker approval", k=8) if r.chunk_id == chunk_id
+    query = "memory limit worker approval"
+    assert not [r for r in corpus.search(query, k=8) if r.chunk_id == chunk_id], (
+        "a high-severity chunk reached the default result set"
+    )
+
+    shown = [
+        r for r in corpus.search(query, k=8, include_quarantined=True) if r.chunk_id == chunk_id
     ]
-    assert matching, "the chunk under test was not retrieved"
-    assert matching[0].injection_severity is Severity.HIGH
+    assert shown, "the chunk under test was not retrievable even when asked for"
+    assert shown[0].injection_severity is Severity.HIGH
+    assert shown[0].quarantined is True
 
 
 def test_results_are_ordered_by_descending_score(corpus: Retriever) -> None:
