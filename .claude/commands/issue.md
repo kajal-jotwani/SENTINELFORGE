@@ -16,13 +16,17 @@ Work GitHub issue **#$1** in `kajal-jotwani/SENTINELFORGE`.
    Wait for confirmation if the approach involves a trade-off Kajal has not already decided.
 5. **Create the branch**: `git checkout -b feat/issue-$1` from `main`.
 6. **Implement**, honouring every architectural invariant in CLAUDE.md.
-7. **Verify**: run `make check`. Report the real output. If something fails, fix it or say plainly that
-   it is failing — never describe a pass you did not observe.
-8. **Audit** if the issue touches security-sensitive code:
+7. **Stage**: `git add` the relevant paths. **Do not commit. Do not push.**
+   Staging comes *before* verification, not after: `tests/test_repo_structure.py` scans `git ls-files`,
+   so an untracked file is invisible to the secret scan. A `make check` run before staging can pass on
+   a state that fails once staged.
+8. **Verify**: run `make check` and report its real output and exit code. If anything fails, fix it,
+   `git add` again, and re-run — the authoritative result is the one from the fully staged tree.
+   Never describe a pass you did not observe.
+9. **Audit** if the issue touches security-sensitive code:
    - `packages/sandbox/**`, `patching.py`, or the approval path → spawn the `sandbox-adversary` agent
    - `packages/mcp_server/**` or `services/api/mcp_client.py` → spawn the `mcp-conformance` agent
    - parsers, chunking, embeddings, retrieval, or injection → spawn the `rag-evaluator` agent
-9. **Stage only**: `git add` the relevant paths. **Do not commit. Do not push.**
 10. **Hand back** with:
     - what changed and why, in a few lines
     - the real `make check` result

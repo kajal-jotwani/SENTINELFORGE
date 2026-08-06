@@ -682,7 +682,9 @@ CORS: explicit origin allowlist from settings, no wildcard when credentials are 
 filename sanitisation against traversal. Access control: optional `API_TOKEN`; when set, mutating routes
 require it — off by default so the evaluator needs no credential, which is itself a requirement. Rate
 limiting: in-process token bucket per IP per route class, with tighter limits on the expensive routes
-(`/ask`, `/tasks`). Errors: one exception handler producing `{error:{code,message,request_id}}` — stack
+(`/ask`, `/tasks`). Errors: one exception handler producing
+`{error:{code,message,hint,retryable,request_id}}` — the same payload as the MCP envelope (§6.2) plus the
+transport-specific `request_id`, so one `SentinelError` renders both without the two shapes drifting — stack
 traces go to the log, never the response. Secrets: `pydantic-settings` only; `.env.example` documents every
 variable with placeholder values; a CI secret scan runs on every push.
 
