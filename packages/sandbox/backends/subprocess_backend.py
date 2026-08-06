@@ -28,15 +28,19 @@ The controls, and what each one is actually for:
 - **argv arrays, never `shell=True`.** Ruff's bandit rules fail the build on `shell=True`,
   so this is enforced by lint rather than by review.
 
-The network block itself lands in #16. Until then the only thing keeping a child off the
-network is the command allowlist, which contains no network binary and no shell to compose
-one with — real, but one layer rather than two.
+The network block is two independent mechanisms, plus a third that is probed rather than
+assumed. `sitecustomize.py` is injected on PYTHONPATH and raises on every socket entry
+point before user code runs; the command allowlist contains no network binary and no shell
+to compose one with; and an unprivileged network namespace is used **when the kernel
+permits it**, which on Render and under Docker's default seccomp profile it does not.
+Assuming that third one works would mean believing the network was off when it was not.
 """
 
 import asyncio
 import contextlib
 import os
 import resource
+import shutil
 import signal
 import sys
 from collections.abc import Callable
@@ -46,6 +50,8 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..policy import Limits, RiskClass, check_command
+
+NETBLOCK_PATH = str(Path(__file__).resolve().parent.parent / "netblock")
 
 
 class ExecutionStatus(StrEnum):
@@ -74,7 +80,7 @@ class SandboxResult(BaseModel):
     truncated: bool = False
     violations: list[str] = Field(default_factory=list)
     command: list[str] = Field(default_factory=list)
-    network: str = "command-allowlist"
+    network: str = "blocked"
 
     @property
     def tests_passed(self) -> bool:
@@ -109,7 +115,7 @@ def _preexec(limits: Limits, drop_to: tuple[int, int] | None) -> None:
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
-def build_environment(workspace: Path) -> dict[str, str]:
+def build_environment(workspace: Path, allow_network: bool = False) -> dict[str, str]:
     """An allowlist. Nothing from the parent environment reaches the child implicitly.
 
     HOME points at the workspace, so a tool that writes a cache or a config file writes it
@@ -125,6 +131,11 @@ def build_environment(workspace: Path) -> dict[str, str]:
         "PYTHONUNBUFFERED": "1",
         "SANDBOX": "1",
     }
+    if not allow_network:
+        # CPython imports sitecustomize at startup, before any user code runs, so this is
+        # the earliest point the child can be modified from outside without patching the
+        # interpreter or trusting the program to cooperate.
+        environment["PYTHONPATH"] = NETBLOCK_PATH
     return environment
 
 
@@ -180,6 +191,26 @@ def _partial(task: "asyncio.Task[tuple[str, bool]]") -> tuple[str, bool]:
     return _CAPTURED.pop(id(task), ("", False))
 
 
+def probe_unshare() -> bool:
+    """Is an unprivileged network namespace available? Probed, never assumed.
+
+    Render's kernel does not permit it and Docker's default seccomp profile blocks it, so
+    assuming it works would mean believing the network was off when it was not.
+    """
+    unshare = shutil.which("unshare")
+    if unshare is None:
+        return False
+    try:
+        import subprocess
+
+        completed = subprocess.run(
+            [unshare, "-rn", "true"], capture_output=True, timeout=5, check=False
+        )
+        return completed.returncode == 0
+    except (OSError, ValueError, Exception):
+        return False
+
+
 def _probe_drop(drop_to: tuple[int, int]) -> bool:
     """Can the sandbox uid actually execute the interpreter? One cheap run answers it."""
     import subprocess
@@ -211,6 +242,7 @@ class SubprocessBackend:
         self, limits: Limits | None = None, drop_privileges_to: tuple[int, int] | None = None
     ) -> None:
         self.limits = limits or Limits()
+        self._unshare_available = probe_unshare()
         # Only meaningful when we are root. When the deployment already runs unprivileged
         # (which the Dockerfile arranges), the limits bind without any of this.
         #
@@ -225,6 +257,11 @@ class SubprocessBackend:
             if os.geteuid() == 0 and drop_privileges_to and _probe_drop(drop_privileges_to)
             else None
         )
+
+    @property
+    def network_mechanism(self) -> str:
+        """What is actually enforcing the block, reported rather than claimed."""
+        return "netns+sitecustomize" if self._unshare_available else "sitecustomize+allowlist"
 
     @property
     def process_limit_enforced(self) -> bool:
@@ -259,12 +296,14 @@ class SubprocessBackend:
             )
 
         command = list(argv)
+        if not allow_network and self._unshare_available:
+            command = ["unshare", "-rn", *command]
         started = asyncio.get_running_loop().time()
         try:
             process = await asyncio.create_subprocess_exec(
                 *command,
                 cwd=str(workspace),
-                env=build_environment(workspace),
+                env=build_environment(workspace, allow_network),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 stdin=asyncio.subprocess.DEVNULL,
@@ -348,7 +387,7 @@ class SubprocessBackend:
             truncated=truncated,
             violations=violations,
             command=argv,
-            network="allowed" if allow_network else "command-allowlist",
+            network="allowed" if allow_network else self.network_mechanism,
         )
 
     @staticmethod
