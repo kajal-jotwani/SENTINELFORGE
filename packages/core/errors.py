@@ -118,3 +118,34 @@ class ProviderUnavailableError(SentinelError):
 class InternalError(SentinelError):
     code = ErrorCode.INTERNAL
     status_code = 500
+
+
+_BY_CODE: dict[ErrorCode, type[SentinelError]] = {
+    ErrorCode.INVALID_INPUT: InvalidInputError,
+    ErrorCode.NOT_FOUND: NotFoundError,
+    ErrorCode.UNAUTHORIZED: UnauthorizedError,
+    ErrorCode.RATE_LIMITED: RateLimitedError,
+    ErrorCode.POLICY_VIOLATION: PolicyViolationError,
+    ErrorCode.APPROVAL_REQUIRED: ApprovalRequiredError,
+    ErrorCode.TIMEOUT: OperationTimeoutError,
+    ErrorCode.MCP_UNAVAILABLE: McpUnavailableError,
+    ErrorCode.PROVIDER_UNAVAILABLE: ProviderUnavailableError,
+    ErrorCode.INTERNAL: InternalError,
+}
+
+
+def error_from_envelope(envelope: dict[str, Any], *, fallback: str) -> SentinelError:
+    """Rebuild the exception a `{code, message, hint, retryable}` envelope describes.
+
+    The MCP tool layer already produced a typed failure. Rebuilding it on the client side
+    keeps one error vocabulary across the process boundary, instead of flattening every
+    tool failure into a 500 the moment it crosses stdio.
+    """
+    try:
+        code = ErrorCode(str(envelope.get("code", "")))
+    except ValueError:
+        code = ErrorCode.INTERNAL
+    return _BY_CODE[code](
+        str(envelope.get("message") or fallback),
+        hint=str(envelope.get("hint") or "check the server log for this request id"),
+    )
