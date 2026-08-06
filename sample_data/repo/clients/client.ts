@@ -30,8 +30,16 @@ export class TextStatsClient {
       throw new Error("baseUrl must not be empty");
     }
     this.baseUrl = options.baseUrl.replace(/\/$/, "");
+
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    if (this.timeoutMs <= 0) {
+      throw new Error("timeoutMs must be greater than 0");
+    }
+
     this.maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
+    if (!Number.isInteger(this.maxAttempts) || this.maxAttempts < 1) {
+      throw new Error("maxAttempts must be at least 1");
+    }
   }
 
   async wordFrequencies(text: string): Promise<WordFrequencies> {
