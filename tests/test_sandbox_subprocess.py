@@ -108,30 +108,16 @@ async def test_only_ran_passed_can_claim_a_pass() -> None:
 
 async def test_a_fork_bomb_is_contained(backend: SubprocessBackend, workspace: Workspace) -> None:
     """Containment means the host is unchanged when it is over, not that a status matched."""
-
-    def live_processes() -> int:
-        count = 0
-        for entry in os.listdir("/proc"):
-            if entry.isdigit():
-                try:
-                    with open(f"/proc/{entry}/stat") as handle:
-                        if handle.read().split()[2] != "Z":
-                            count += 1
-                except OSError:
-                    pass
-        return count
-
-    before = live_processes()
+    before = _live_processes()
     result = await run(backend, workspace, "forkbomb.py")
-    time.sleep(1.0)
 
     assert result.status in {
         ExecutionStatus.KILLED,
         ExecutionStatus.TIMEOUT,
         ExecutionStatus.RAN_FAILED,
     }
-    # An uncontained bomb leaves ten thousand or more; the margin is for concurrent tests.
-    assert live_processes() < before + 100, "the fork bomb left live processes behind"
+    after = _settled_live_processes(before, tolerance=100)
+    assert after < before + 100, "the fork bomb left live processes behind"
 
 
 def test_rlimit_nproc_is_not_enforced_for_root() -> None:
@@ -328,3 +314,31 @@ async def test_the_original_repository_is_never_modified(
     await run(backend, workspace, "ok.py")
     after = {path.name: path.read_bytes() for path in workspace.source.iterdir()}
     assert before == after
+
+
+def _settled_live_processes(baseline: int, tolerance: int, timeout_s: float = 15.0) -> int:
+    """Poll until the host process count settles back near the baseline.
+
+    A single sample after a fixed sleep measures whatever else the suite happens to be
+    running at that instant. Polling measures the property we actually care about: that the
+    count *returns*. An uncontained fork bomb leaves ten thousand and never comes back.
+    """
+    deadline = time.monotonic() + timeout_s
+    count = _live_processes()
+    while count > baseline + tolerance and time.monotonic() < deadline:
+        time.sleep(0.5)
+        count = _live_processes()
+    return count
+
+
+def _live_processes() -> int:
+    count = 0
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                with open(f"/proc/{entry}/stat") as handle:
+                    if handle.read().split()[2] != "Z":
+                        count += 1
+            except OSError:
+                pass
+    return count
