@@ -39,11 +39,30 @@ ALLOWED_MODULES = frozenset({"pytest", "unittest"})
 # code together, so `ls` returning 0 is a successful command rather than a passing suite.
 TEST_RUNNER_MODULES = frozenset({"pytest", "unittest"})
 
-# Modes that print something and exit without collecting a test. `pytest --version` exits 0,
-# so counting it as a test run puts a green "tests passed" on a command that ran none.
+# Modes that print something and exit without running a test body. `pytest --version` exits
+# 0, so counting it as a test run puts a green "tests passed" on a command that ran none.
+# `--setup-only` and `--setup-plan` are the same shape and easier to miss: pytest's own help
+# says "do not execute tests" and "would be executed", and both exit 0.
 NON_EXECUTING_TEST_FLAGS = frozenset(
-    {"--version", "-V", "--help", "-h", "--collect-only", "--co", "--fixtures", "--markers"}
+    {
+        "--version",
+        "-V",
+        "--help",
+        "-h",
+        "--collect-only",
+        "--co",
+        "--fixtures",
+        "--funcargs",
+        "--fixtures-per-test",
+        "--setup-only",
+        "--setup-plan",
+        "--markers",
+    }
 )
+
+# Node's, kept separate rather than merged into the set above: `-v` is `--version` to node
+# and `--verbose` to pytest, and one shared list would stop `pytest -v` counting as a run.
+NODE_NON_EXECUTING_FLAGS = frozenset({"--version", "-v", "--help", "-h"})
 
 # Each of these stops CPython importing `sitecustomize`, which is where the socket block
 # lives. `-I` implies `-E` and `-s`; `-S` skips `site` entirely. Denied rather than escalated:
@@ -238,10 +257,28 @@ def runs_tests(argv: list[str]) -> bool:
         module = _parse_interpreter(argv).module
         return module in TEST_RUNNER_MODULES and not _prints_and_exits(arguments)
     if program == "node":
-        # Positional: node stops reading its own options at the first non-option word, and
-        # everything after that belongs to the script.
-        return any(_flag_name(word) == "--test" for word in takewhile(_is_option, arguments))
+        return _node_runs_tests(arguments)
     return False
+
+
+def _node_runs_tests(arguments: list[str]) -> bool:
+    """`node --test` starts node's runner; `node app.js --test` hands `--test` to the script.
+
+    Node stops reading its own options at the script path, so only what comes before the
+    first non-option word counts. That under-reports when one of node's options takes a
+    separate value — `node --test-reporter spec --test x.js` reads `spec` as the script and
+    stops — and the alternative, scanning the whole argv, over-reports for
+    `node app.js --test`.
+
+    The direction decides it. Under-reporting calls a real pass unverified, which a human
+    reading the run can correct; over-reporting is a fabricated test result, which is what
+    this function exists to prevent and what the brief disqualifies on. Having both would
+    take node's own option table, which is exactly the list this module refuses to keep.
+    """
+    options = list(takewhile(_is_option, arguments))
+    if any(_flag_name(option) in NODE_NON_EXECUTING_FLAGS for option in options):
+        return False
+    return any(_flag_name(option) == "--test" for option in options)
 
 
 def _is_option(word: str) -> bool:

@@ -411,3 +411,33 @@ async def test_a_blocked_progress_channel_cannot_hold_the_result_hostage(
 
     assert session.sent == 1, "the first send should have parked, blocking the rest"
     assert len(result.report.steps) == 7
+
+
+async def test_cancelling_a_run_still_cancels_it_while_the_pump_is_draining(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Swallowing the cancellation to protect the report protects it too well.
+
+    `invoke`'s deadline arrives as a cancellation, and a drain that catches it and returns
+    normally hands back a successful result for work that was stopped — the tool reporting a
+    run it did not finish. Bounded and swallowed applies to the pump's own failures only.
+    """
+    from packages.mcp_server import tools
+
+    _stub_the_loop(monkeypatch)
+    monkeypatch.setattr(tools, "PUMP_DRAIN_S", 30.0)
+    _session, binding = _reporting("block")
+
+    async def call() -> Any:
+        with binding:
+            return await tools.run_task(
+                tools.RunTaskInput(task_id="t1", prompt="Describe it.", target_files=[])
+            )
+
+    running = asyncio.create_task(call())
+    await asyncio.sleep(0.05)  # let it reach the drain
+    running.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert running.cancelled(), "the cancellation was absorbed and reported as a result"

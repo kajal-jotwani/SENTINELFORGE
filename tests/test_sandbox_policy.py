@@ -224,15 +224,27 @@ def test_the_module_the_workflow_needs_is_still_free() -> None:
         (["python", "-m", "timeit"], False),
         (["node", "build.js"], False),
         ([], False),
-        # Prints and exits. Exit code 0, no test collected — the shape a green badge should
-        # not be rendered from.
+        # Prints, or sets up and stops, and exits 0 without running a test body. Verified by
+        # executing each one against a suite whose test writes a marker file: the marker is
+        # absent and the exit code is 0, which is the shape a green badge comes from.
         (["pytest", "--version"], False),
         (["pytest", "--help"], False),
         (["pytest", "--collect-only"], False),
+        (["pytest", "--setup-only"], False),
+        (["pytest", "--setup-plan"], False),
+        (["pytest", "--fixtures-per-test"], False),
         (["python", "-m", "pytest", "-V"], False),
+        # Real runs that happen to look unusual. `-v` is verbose to pytest and `--version`
+        # to node, which is why the two exclusion lists are not one list.
+        (["pytest", "-v"], True),
+        (["pytest", "--lf", "-p", "no:cacheprovider"], True),
+        (["python", "-m", "unittest", "discover"], True),
         # `node` stops reading its own options at the first non-option word, so this passes
         # `--test` to the script as argv and never starts node's runner.
         (["node", "app.js", "--test"], False),
+        (["node", "--test", "--version"], False),
+        (["node", "--test", "-v"], False),
+        (["node", "--test", "tests/"], True),
     ],
 )
 def test_only_a_test_runner_can_produce_a_test_result(argv: list[str], expected: bool) -> None:
@@ -464,3 +476,20 @@ def test_grant_to_changes_ownership_of_the_whole_tree(repo: Path) -> None:
         workspace.grant_to(65534, 65534)
         for path in workspace.path.rglob("*"):
             assert path.stat().st_uid == 65534
+
+
+def test_where_the_node_check_gives_up_it_gives_up_towards_refusing() -> None:
+    """Node's own options take separate values, so the first non-option word is not reliably
+    the script: `node --test-reporter spec --test x.js` stops at `spec` and reports False for
+    a suite that really ran.
+
+    Asserted rather than left implicit, because the choice is the point. Scanning the whole
+    argv would fix this and make `node app.js --test` report a pass for a script that was
+    handed `--test` as a string — and between calling a real pass unverified and claiming a
+    pass that never happened, only the second is a disqualifier.
+    """
+    assert runs_tests(["node", "--test-reporter", "spec", "--test", "x.js"]) is False
+    assert runs_tests(["node", "-r", "./setup.cjs", "--test", "x.js"]) is False
+    assert runs_tests(["node", "--test-reporter=spec", "--test", "x.js"]) is True, (
+        "the joined spelling keeps the value out of the way, so this one is decidable"
+    )

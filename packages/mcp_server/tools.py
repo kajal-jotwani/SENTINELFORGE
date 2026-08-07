@@ -760,15 +760,20 @@ async def run_task(payload: RunTaskInput) -> RunTaskOutput:
         report = await loop.run(payload.task_id, payload.prompt, payload.target_files)
     finally:
         queue.put_nowait(None)
-        # Bounded and swallowed, because the pump only *reports* on the work and must not be
-        # able to decide its outcome. A client that disconnected mid-run makes `send` raise,
-        # and a bare `await` here threw that away a completed 180-second report — or, worse,
-        # replaced the real exception with a transport one. A `send` parked on a blocked
-        # write hung past `invoke`'s own timeout, which has already fired by the time this
-        # runs, so no OperationTimeoutError envelope was ever produced.
         try:
             await asyncio.wait_for(pumping, PUMP_DRAIN_S)
-        except (Exception, asyncio.CancelledError):
+        except asyncio.CancelledError:
+            # Re-raised, never swallowed. `invoke`'s deadline can land while this is
+            # draining, and a cancelled drain that returns normally turns a timeout into a
+            # successful result — the tool reporting work it did not finish.
+            pumping.cancel()
+            raise
+        except Exception:
+            # Bounded and swallowed, because the pump only *reports* on the work and must
+            # not decide its outcome. A client that disconnected mid-run makes `send` raise,
+            # and a bare `await` here threw away a completed 180-second report, or replaced
+            # the real exception with a transport one. A `send` parked on a blocked write
+            # hung past `invoke`'s own timeout, so no envelope was produced at all.
             pumping.cancel()
     return RunTaskOutput(report=report)
 
