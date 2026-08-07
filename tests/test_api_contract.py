@@ -96,16 +96,32 @@ def test_the_committed_openapi_document_is_the_one_this_code_produces() -> None:
 
 
 def test_every_route_documents_a_typed_response() -> None:
-    """`dict[str, Any]` generates `unknown` on the client, which is a type in name only."""
+    """`dict[str, Any]` generates `unknown` on the client, which is a type in name only.
+
+    Read from whichever success status the route declares — `POST /api/tasks` answers 202,
+    and a check that only looked at 200 would pass it as "nothing to see".
+    """
     schema = create_app().openapi()
     untyped = []
     for path, operations in schema["paths"].items():
         for method, operation in operations.items():
-            body = operation["responses"].get("200", {}).get("content", {})
-            declared = body.get("application/json", {}).get("schema", {})
+            success = next((code for code in operation["responses"] if code.startswith("2")), None)
+            assert success, f"{method.upper()} {path} documents no success response"
+            content = operation["responses"][success].get("content", {})
+            if "text/event-stream" in content:
+                continue  # a stream is not one JSON body; test_api_events.py covers its frames
+            declared = content.get("application/json", {}).get("schema", {})
             if not declared.get("$ref") and declared.get("type") != "array":
                 untyped.append(f"{method.upper()} {path}")
     assert not untyped, f"routes with no response model: {untyped}"
+
+
+def test_the_event_stream_is_documented_as_a_stream() -> None:
+    """Otherwise the generated client types it as JSON and a consumer parses the first
+    frame as the whole body."""
+    schema = create_app().openapi()
+    responses = schema["paths"]["/api/tasks/{task_id}/events"]["get"]["responses"]
+    assert "text/event-stream" in responses["200"]["content"]
 
 
 def test_every_error_response_is_the_documented_envelope() -> None:

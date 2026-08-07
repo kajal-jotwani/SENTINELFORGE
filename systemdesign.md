@@ -52,7 +52,7 @@ Every mandatory line in the brief, and where it is satisfied. This table is the 
 | Official SDK, ≥5 meaningful tools covering ingestion / retrieval / repo inspection / patch proposal / sandbox execution | `mcp` Python SDK, **11 tools** (§6.1) |
 | ≥1 resource, ≥1 reusable prompt | `sentinelforge://index/manifest`, `code_task` prompt |
 | Typed schemas, strict validation, structured responses, actionable errors, timeouts on every tool | Pydantic in+out models, `@tool` wrapper enforcing `asyncio.timeout` (§6.2) |
-| Health endpoint + integration test proving an MCP client can discover and invoke tools | `GET /api/health`, `system_status` tool, `tests/test_mcp_integration.py` |
+| Health endpoint + integration test proving an MCP client can discover and invoke tools | `GET /api/health`, `system_status` tool, `tests/test_api_mcp_client.py` |
 | Web app and agent use MCP for the core workflow | Import-boundary lint rule (§11.4) |
 
 ### 2.3 RAG (§4.2)
@@ -506,8 +506,19 @@ live in the video as third-party proof that the protocol implementation is real.
 ### 7.1 The loop
 
 A state machine, not a while-loop with a mega-prompt. Each step is a module with a typed input and a typed
-`StepRecord` output, persisted to `task_steps` and streamed to the UI over SSE. The user watches the same
-records the tests assert on.
+`StepRecord` output. The user watches the same records the tests assert on.
+
+**How a step reaches the browser while the loop is still running.** The agent runs behind the MCP boundary,
+so its progress has to cross a process boundary before it can cross an HTTP one. MCP has progress
+notifications for exactly this: the client sends a progress token with `tools/call`, `run_task` sends
+`progress`/`total`/`message` against it as each step is recorded, and the API fans those out to whoever is
+watching `GET /api/tasks/{id}/events`. Inventing a side channel would have meant a second transport to keep
+alive; a client that does not ask for progress still gets nothing extra.
+
+`POST /api/tasks` therefore returns `202` with a task id rather than blocking for up to three minutes — a
+blocking call gives the browser nothing to show and puts the whole run behind one request a proxy may cut.
+`GET /api/tasks/{id}` reports the same state in one shape whether the run is going, finished or failed, so
+a client without `EventSource` can poll it without branching on a status code.
 
 ```mermaid
 sequenceDiagram

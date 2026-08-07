@@ -11,11 +11,13 @@ import { Badge } from "./components/primitives";
 import { Ask } from "./screens/Ask";
 import { Ingest } from "./screens/Ingest";
 import { System as SystemScreen } from "./screens/System";
+import { Task } from "./screens/Task";
 import type { System } from "./types";
 
 const SCREENS = {
   ingest: { label: "Ingest", render: () => <Ingest /> },
   ask: { label: "Ask", render: () => <Ask /> },
+  task: { label: "Task", render: () => <Task /> },
   system: { label: "System", render: () => <SystemScreen /> },
 } as const;
 

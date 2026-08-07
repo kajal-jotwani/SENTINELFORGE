@@ -11,7 +11,7 @@ which spawns the real MCP server and seeds the corpus. The state the lifespan wo
 set directly instead, so this is the real app with one seam replaced.
 """
 
-from collections import OrderedDict
+import time
 from typing import Any
 
 from fastapi import FastAPI
@@ -22,10 +22,23 @@ import packages.mcp_server  # noqa: F401 — importing registers every tool
 from packages.core.config import Settings
 from packages.core.errors import InvalidInputError
 from packages.mcp_server.registry import REGISTRY
+from services.api import tasks
 from services.api.main import create_app
 from services.api.mcp_client import ToolDescription
 
 STEP = {"ordinal": 0, "step": "analyse", "status": "ok", "summary": "s", "payload": {}}
+
+# What the server sends over progress notifications, in the wire format `run_task` uses:
+# the step name, a pipe, then the summary.
+PROGRESS_STEPS = [
+    "analyse|Task understood as a code change over 1 file(s).",
+    "plan|Retrieve the governing policy, inspect the target, patch, then test.",
+    "retrieve|1 cited passage(s); 0 withheld.",
+    "propose_patch|Patch touching textstats/analyze.py.",
+    "sandbox_exec|The tests ran and passed.",
+    "self_critique|Nothing has been written to the repository.",
+    "final_report|Awaiting approval.",
+]
 
 DEFAULT_RESPONSES: dict[str, dict[str, Any]] = {
     "ping": {"server": "sentinelforge", "version": "0.1.0", "echo": ""},
@@ -166,7 +179,12 @@ class FakeMcp:
     async def probe(self, timeout: float = 5.0) -> bool:
         return self.connected
 
-    async def call(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def call(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        on_progress: Any = None,
+    ) -> dict[str, Any]:
         self.calls.append((name, dict(arguments or {})))
         spec = _spec(name)
         try:
@@ -175,6 +193,13 @@ class FakeMcp:
             raise InvalidInputError(
                 f"{name}: input did not match the tool's schema", hint=str(exc)
             ) from exc
+
+        # The real server streams the loop's steps back over progress notifications while
+        # the call is still open. A fake that returned only the final report would let a
+        # broken stream pass every test that matters.
+        if on_progress is not None:
+            for ordinal, step in enumerate(PROGRESS_STEPS, start=1):
+                await on_progress(float(ordinal), float(len(PROGRESS_STEPS)), step)
 
         if name in self._overrides:
             value = self._overrides[name]
@@ -202,9 +227,29 @@ def build_app(fake: FakeMcp | None = None, **overrides: Any) -> FastAPI:
     settings = Settings(_env_file=None, **overrides)
     app = create_app(settings)
     app.state.mcp = fake or FakeMcp()
-    app.state.tasks = OrderedDict[str, dict[str, Any]]()
+    app.state.tasks = tasks.Registry()
+    app.state.running = set[Any]()
     app.state.settings = settings
     return app
+
+
+def run_task(client: TestClient, prompt: str = "add a guard", **body: Any) -> dict[str, Any]:
+    """POST a task and wait for the background run to finish.
+
+    `POST /api/tasks` returns as soon as the run starts, so a test that asserted on the
+    response would be asserting on an empty shell. This polls the state route, which is also
+    what a browser without EventSource would do.
+    """
+    accepted = client.post("/api/tasks", json={"prompt": prompt, **body})
+    assert accepted.status_code == 202, accepted.text
+    task_id = accepted.json()["task_id"]
+
+    for _ in range(200):
+        state = client.get(f"/api/tasks/{task_id}").json()
+        if state["status"] != "running":
+            return dict(state)
+        time.sleep(0.01)
+    raise AssertionError(f"task {task_id} never finished")
 
 
 def build_client(fake: FakeMcp | None = None, **overrides: Any) -> TestClient:

@@ -714,20 +714,46 @@ class RunTaskOutput(Output):
 )
 async def run_task(payload: RunTaskInput) -> RunTaskOutput:
     """The agent runs here rather than in the API, and reaches its own tools through
-    `invoke` — the same validation, timeout and error envelope any other client gets."""
-    from packages.agent.loop import AgentLoop
+    `invoke` — the same validation, timeout and error envelope any other client gets.
+
+    Steps are streamed as MCP progress notifications while the loop runs, so a client can
+    show the timeline rather than a spinner for three minutes. The loop's `persist` hook is
+    synchronous, so records go onto a queue and one pump sends them: a fire-and-forget task
+    per record would deliver in whatever order the scheduler chose, and a timeline out of
+    order is worse than no timeline.
+    """
+    import asyncio
+
+    from packages.agent.loop import AgentLoop, StepRecord
     from packages.agent.providers import build_provider
 
     from .context import get_context
+    from .progress import current
     from .registry import invoke
 
     async def call(name: str, arguments: dict[str, object]) -> dict[str, object]:
         return await invoke(name, arguments)
 
-    loop = AgentLoop(build_provider(get_context().settings), call)
-    return RunTaskOutput(
-        report=await loop.run(payload.task_id, payload.prompt, payload.target_files)
+    reporter = current()
+    queue: asyncio.Queue[StepRecord | None] = asyncio.Queue()
+
+    async def pump() -> None:
+        while (record := await queue.get()) is not None:
+            if reporter is not None:
+                await reporter.send(record.ordinal + 1, f"{record.step.value}|{record.summary}")
+
+    pumping = asyncio.create_task(pump())
+    loop = AgentLoop(
+        build_provider(get_context().settings),
+        call,
+        persist=lambda _task, record: queue.put_nowait(record),
     )
+    try:
+        report = await loop.run(payload.task_id, payload.prompt, payload.target_files)
+    finally:
+        queue.put_nowait(None)
+        await pumping
+    return RunTaskOutput(report=report)
 
 
 # --- 9. issue_approval -----------------------------------------------------------------------

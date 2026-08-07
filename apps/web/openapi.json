@@ -294,7 +294,7 @@
           "tasks"
         ],
         "summary": "Create Task",
-        "description": "The agent runs inside the MCP server; this route is a client of it.\n\nImporting the agent here to run the loop would make the boundary a naming\nconvention, and the AST test that guards it would be enforcing nothing.",
+        "description": "Starts the run and returns. The client watches `/tasks/{id}/events`.\n\nThe agent runs inside the MCP server; this route is a client of it. Importing the\nagent here would make the boundary a naming convention, and the AST test that\nguards it would be enforcing nothing.",
         "operationId": "create_task_api_tasks_post",
         "parameters": [
           {
@@ -325,12 +325,12 @@
           }
         },
         "responses": {
-          "200": {
+          "202": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TaskReport"
+                  "$ref": "#/components/schemas/TaskAccepted"
                 }
               }
             }
@@ -354,6 +354,7 @@
           "tasks"
         ],
         "summary": "Get Task",
+        "description": "One shape whether it is running, finished or failed, so a client polling this as\nan SSE fallback never has to branch on a status code.",
         "operationId": "get_task_api_tasks__task_id__get",
         "parameters": [
           {
@@ -372,7 +373,50 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TaskReport"
+                  "$ref": "#/components/schemas/TaskState"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/tasks/{task_id}/events": {
+      "get": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Task Events",
+        "description": "The step timeline, live.\n\n`X-Accel-Buffering` and the disabled cache are for the proxies in front of this: a\nbuffered SSE stream arrives all at once at the end, which looks exactly like the\nblocking call this replaced.",
+        "operationId": "task_events_api_tasks__task_id__events_get",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Task Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`step` events, then a terminal `report` or `error`.",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -465,7 +509,7 @@
           "tasks"
         ],
         "summary": "Reject",
-        "description": "Forgetting the report is what makes the rejection stick: `approve` will not mint\na token for a task it cannot find.",
+        "description": "Forgetting the run is what makes the rejection stick: `approve` will not mint a\ntoken for a task it cannot find.",
         "operationId": "reject_api_tasks__task_id__reject_post",
         "parameters": [
           {
@@ -614,7 +658,8 @@
         "required": [
           "question",
           "citations",
-          "quarantined_count"
+          "quarantined_count",
+          "notice"
         ],
         "title": "Answer"
       },
@@ -908,7 +953,8 @@
         },
         "type": "object",
         "required": [
-          "documents"
+          "documents",
+          "totals"
         ],
         "title": "DocumentList"
       },
@@ -1373,6 +1419,35 @@
         ],
         "title": "SandboxStatus"
       },
+      "Step": {
+        "properties": {
+          "ordinal": {
+            "type": "integer",
+            "title": "Ordinal"
+          },
+          "total": {
+            "type": "integer",
+            "title": "Total"
+          },
+          "step": {
+            "type": "string",
+            "title": "Step"
+          },
+          "summary": {
+            "type": "string",
+            "title": "Summary"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ordinal",
+          "total",
+          "step",
+          "summary"
+        ],
+        "title": "Step",
+        "description": "One entry in the live timeline, as it arrives over MCP progress notifications."
+      },
       "StepRecord": {
         "properties": {
           "ordinal": {
@@ -1570,6 +1645,25 @@
         "title": "System",
         "description": "The System screen. Every field below the first two may be missing when the boundary\ncannot answer \u2014 which is the case this screen exists to show."
       },
+      "TaskAccepted": {
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "title": "Task Id"
+          },
+          "status": {
+            "type": "string",
+            "const": "running",
+            "title": "Status"
+          }
+        },
+        "type": "object",
+        "required": [
+          "task_id",
+          "status"
+        ],
+        "title": "TaskAccepted"
+      },
       "TaskReport": {
         "properties": {
           "task_id": {
@@ -1670,13 +1764,21 @@
           "task_id",
           "prompt",
           "status",
+          "plan",
+          "evidence",
+          "quarantined_sources",
+          "patch_id",
+          "unified_diff",
           "execution_status",
           "tests_passed",
           "execution_summary",
+          "risk_notes",
           "critique",
+          "steps",
           "awaiting_approval"
         ],
-        "title": "TaskReport"
+        "title": "TaskReport",
+        "description": "No defaults: this is always built from a complete `run_task` payload, and a default\nwould make every list optional in the generated client for no reason."
       },
       "TaskRequest": {
         "properties": {
@@ -1701,6 +1803,60 @@
           "prompt"
         ],
         "title": "TaskRequest"
+      },
+      "TaskState": {
+        "properties": {
+          "task_id": {
+            "type": "string",
+            "title": "Task Id"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "running",
+              "done",
+              "failed"
+            ],
+            "title": "Status"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/Step"
+            },
+            "type": "array",
+            "title": "Steps"
+          },
+          "report": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TaskReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorBody"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "task_id",
+          "status",
+          "steps",
+          "report",
+          "error"
+        ],
+        "title": "TaskState",
+        "description": "The same shape running, finished or failed, so a client polling this never branches\non a status code to find out which fields exist."
       },
       "ToolSummary": {
         "properties": {

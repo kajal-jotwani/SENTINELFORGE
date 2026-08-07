@@ -20,6 +20,7 @@ from typing import Any, Self, cast
 
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, get_default_environment, stdio_client
+from mcp.shared.dispatcher import ProgressFnT
 from mcp.types import RequestParamsMeta
 
 from packages.core.config import Settings, get_settings
@@ -176,8 +177,17 @@ class McpClient:
 
     # --- calls --------------------------------------------------------------------
 
-    async def call(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def call(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        on_progress: ProgressFnT | None = None,
+    ) -> dict[str, Any]:
         """Invoke a tool. Reconnects once on a dead child; never hangs.
+
+        `on_progress` opts into MCP progress notifications: the SDK mints a token, sends it
+        with the request, and routes what comes back to the callback. Nothing is sent to a
+        caller that did not ask.
 
         Raises `SentinelError` — either the one the tool returned, rebuilt from its
         envelope, or `MCP_UNAVAILABLE` if the boundary itself is down.
@@ -195,7 +205,7 @@ class McpClient:
                         continue
 
                 try:
-                    return await self._call_locked(name, arguments)
+                    return await self._call_locked(name, arguments, on_progress)
                 except SentinelError:
                     raise
                 except Exception as exc:
@@ -211,7 +221,12 @@ class McpClient:
                 detail=self._last_error,
             )
 
-    async def _call_locked(self, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
+    async def _call_locked(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None,
+        on_progress: ProgressFnT | None = None,
+    ) -> dict[str, Any]:
         session = self._session
         if session is None:
             raise McpUnavailableError(
@@ -225,7 +240,9 @@ class McpClient:
         if request_id:
             meta = cast("RequestParamsMeta", {REQUEST_ID_META_KEY: request_id})
         async with asyncio.timeout(CALL_TIMEOUT_S):
-            result = await session.call_tool(name, arguments or {}, meta=meta)
+            result = await session.call_tool(
+                name, arguments or {}, meta=meta, progress_callback=on_progress
+            )
 
         payload = result.structured_content
         if payload is None and result.content:

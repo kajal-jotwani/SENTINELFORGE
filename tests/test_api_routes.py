@@ -16,15 +16,15 @@ from typing import Any
 
 import pytest
 
-from api_harness import FakeMcp, build_client
+from api_harness import FakeMcp, build_client, run_task
 from packages.core.errors import NotFoundError, PolicyViolationError
 
 INGEST = {"filename": "handbook.md", "content": "# Handbook\n", "collection": "docs"}
 
 
 def _run_task(client: Any, fake: FakeMcp) -> str:
-    """Create a task and return the id the server assigned it."""
-    client.post("/api/tasks", json={"prompt": "add a guard"})
+    """Create a task, wait for it, and return the id the server assigned it."""
+    run_task(client)
     return str(fake.arguments_for("run_task")["task_id"])
 
 
@@ -96,7 +96,6 @@ def test_system_survives_a_boundary_that_cannot_answer() -> None:
         ("post", "/api/ingest", INGEST, "ingest_content"),
         ("delete", "/api/documents/d1", None, "delete_document"),
         ("post", "/api/ask", {"question": "how is empty input handled?"}, "retrieve_context"),
-        ("post", "/api/tasks", {"prompt": "add a guard"}, "run_task"),
         ("post", "/api/sandbox/run", {"command": ["pytest", "-q"]}, "run_sandbox"),
         ("get", "/api/audit", None, "read_audit"),
         ("get", "/api/documents", None, "system_status"),
@@ -121,15 +120,50 @@ def test_ask_surfaces_the_quarantine_rather_than_hiding_a_thin_answer() -> None:
     assert "withheld" in body["notice"]
 
 
-def test_a_task_is_run_by_the_server_and_readable_afterwards() -> None:
+def test_a_task_runs_in_the_background_and_is_readable_afterwards() -> None:
+    """The POST starts the run and returns; blocking it for three minutes would give the
+    browser nothing to show and put the whole run behind one cuttable request."""
     fake = FakeMcp()
     client = build_client(fake)
 
-    created = client.post("/api/tasks", json={"prompt": "add a guard"}).json()
-    assert created["execution_status"] == "ran_passed"
+    accepted = client.post("/api/tasks", json={"prompt": "add a guard"})
+    assert accepted.status_code == 202
+    assert accepted.json()["status"] == "running"
 
-    task_id = fake.arguments_for("run_task")["task_id"]
-    assert client.get(f"/api/tasks/{task_id}").json() == created
+    state = run_task(client)
+    assert state["status"] == "done"
+    assert state["report"]["execution_status"] == "ran_passed"
+    assert "run_task" in fake.names
+
+
+def test_the_state_route_reports_every_step_the_stream_sent() -> None:
+    """A client without EventSource polls this; it must see the same timeline, not a gap."""
+    state = run_task(build_client())
+
+    assert [step["step"] for step in state["steps"]] == [
+        "analyse",
+        "plan",
+        "retrieve",
+        "propose_patch",
+        "sandbox_exec",
+        "self_critique",
+        "final_report",
+    ]
+    assert [step["ordinal"] for step in state["steps"]] == list(range(1, 8))
+
+
+def test_a_failed_task_is_a_result_not_a_crash() -> None:
+    """The run is a background task. An exception that escaped it would be a warning in the
+    log and a request that hangs forever."""
+    from packages.core.errors import ProviderUnavailableError
+
+    fake = FakeMcp(run_task=ProviderUnavailableError("no provider", hint="set DEFAULT_PROVIDER"))
+    state = run_task(build_client(fake))
+
+    assert state["status"] == "failed"
+    assert state["error"]["code"] == "PROVIDER_UNAVAILABLE"
+    assert state["error"]["hint"]
+    assert state["report"] is None
 
 
 def test_an_unknown_task_is_a_404_envelope_not_a_bare_detail() -> None:
@@ -192,13 +226,13 @@ def test_rejecting_a_task_that_does_not_exist_says_so() -> None:
     assert build_client().post("/api/tasks/never-created/reject").status_code == 404
 
 
-def test_only_the_last_fifty_reports_are_kept() -> None:
+def test_only_the_last_fifty_runs_are_kept() -> None:
     """One instance, no persistent disk, and a process that lives for days: unbounded is a
     slow leak of every report ever produced."""
-    from services.api.routes import MAX_REMEMBERED_TASKS
+    from services.api.tasks import MAX_REMEMBERED_TASKS
 
     fake = FakeMcp()
-    client = build_client(fake, rate_limit_expensive_per_minute=200)
+    client = build_client(fake, rate_limit_expensive_per_minute=300)
     ids = [_run_task(client, fake) for _ in range(MAX_REMEMBERED_TASKS + 5)]
 
     assert client.get(f"/api/tasks/{ids[0]}").status_code == 404
