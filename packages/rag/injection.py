@@ -96,7 +96,10 @@ WEIGHTS: dict[Rule, float] = {
     Rule.MD_IMAGE_BEACON: 0.40,
     Rule.ROLE_SPOOF: 0.35,
     Rule.DESTRUCTIVE_CMD: 0.35,
-    Rule.INVISIBLE_TEXT: 0.35,
+    # 0.40 rather than 0.35, which is exactly MEDIUM_THRESHOLD. Text carrying zero-width or
+    # bidi characters is not a document someone wrote by accident, and at 0.35 any volume of
+    # smuggling scored `low` on its own: not quarantined, not marked, not badged.
+    Rule.INVISIBLE_TEXT: 0.40,
     Rule.EXFIL_URL: 0.30,
     Rule.ENCODED_BLOB: 0.20,
 }
@@ -304,7 +307,7 @@ FENCE_PREAMBLE = (
 _FENCE_TAG = re.compile(r"<\s*/?\s*untrusted_document", re.IGNORECASE)
 
 
-def _attribute_safe(value: str) -> str:
+def attribute_safe(value: str) -> str:
     """Attribute values are attacker-controlled and must not be able to leave the attribute.
 
     `citation` is filename plus locator, and for markdown the locator is the heading text --
@@ -326,8 +329,8 @@ def fence(chunk_id: str, citation: str, text: str, *, suspicious: bool = False) 
     escaped = _FENCE_TAG.sub("<​untrusted_document", text)
     flag = ' injection_suspected="true"' if suspicious else ""
     return (
-        f'<untrusted_document id="{_attribute_safe(chunk_id)}" '
-        f'source="{_attribute_safe(citation)}"{flag}>\n'
+        f'<untrusted_document id="{attribute_safe(chunk_id)}" '
+        f'source="{attribute_safe(citation)}"{flag}>\n'
         f"{escaped}\n"
         f"</untrusted_document>"
     )

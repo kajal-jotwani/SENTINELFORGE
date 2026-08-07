@@ -56,6 +56,26 @@ def _split_lines(unit: ParsedUnit, max_chars: int) -> list[tuple[str, SourceSpan
             )
             buffer = []
             buffer_start = offset + index
+
+        if len(line) > max_chars:
+            # This loop only ever broke *between* lines, so the budget was unenforced for
+            # anything line-addressed: a minified bundle or a single-line 10 MB .txt became
+            # one chunk, embedded as one string and returned whole. Markdown escaped it only
+            # because `_pack` has this fallback and `_split_lines` did not. Slicing keeps the
+            # span honest — every piece really is on that one line.
+            if buffer:
+                pieces.append(
+                    ("\n".join(buffer), _narrowed(unit.span, buffer_start, offset + index - 1))
+                )
+                buffer = []
+            line_span = _narrowed(unit.span, offset + index, offset + index)
+            pieces.extend(
+                (line[start : start + max_chars], line_span)
+                for start in range(0, len(line), max_chars)
+            )
+            buffer_start = offset + index + 1
+            continue
+
         buffer.append(line)
 
     if buffer:

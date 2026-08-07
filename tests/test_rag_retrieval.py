@@ -22,6 +22,7 @@ from packages.rag.embeddings import Vectors, l2_normalise
 from packages.rag.retrieval import (
     Bm25Index,
     Retriever,
+    _guarantee_top_hits,
     reciprocal_rank_fusion,
     tokenise,
 )
@@ -431,3 +432,23 @@ def test_lexical_index_tracks_chunk_text_not_only_the_vector_matrix(store_db: st
 
     assert retriever._lexical_index().search("alpha", 3) == []
     assert retriever._lexical_index().search("omega", 3)
+
+
+def test_a_promoted_hit_lands_in_the_window_rather_than_at_the_top() -> None:
+    """The docstring said "into the returned window … ordering otherwise untouched"; the code
+    prepended, so a chunk RRF ranked ninth came back first — ahead of one both retrievers
+    agreed on, and with a lower `score` than the result below it.
+
+    `results` is presented as ordered by `score`, so a client that re-sorted got a different
+    answer than the server showed. And a document needed to win one retriever's top slot for
+    one query to become the leading citation.
+    """
+    fused = [(f"c{index}", 0.05 - index * 0.001) for index in range(6)]
+    promoted = _guarantee_top_hits(fused, [["dense_only"], ["lexical_only"]], k=6)
+
+    identifiers = [chunk_id for chunk_id, _ in promoted]
+    assert identifiers[:4] == ["c0", "c1", "c2", "c3"], "the agreed-on hits were displaced"
+    assert identifiers[4:6] == ["dense_only", "lexical_only"], "both promotions must fit"
+
+    scores = [score for _, score in promoted[:6]]
+    assert scores == sorted(scores, reverse=True), f"results are not ordered by score: {scores}"

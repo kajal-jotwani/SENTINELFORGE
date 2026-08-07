@@ -3,9 +3,11 @@
 from itertools import pairwise
 from pathlib import Path
 
+import pytest
+
 from packages.core.types import Locator, SourceSpan
 from packages.rag.chunking import MAX_CHUNK_CHARS, chunk_units
-from packages.rag.parsers import ParsedUnit, parse
+from packages.rag.parsers import ParsedUnit, media_type_for, parse
 
 DOCS = Path(__file__).resolve().parent.parent / "sample_data" / "docs"
 SAMPLE_REPO = Path(__file__).resolve().parent.parent / "sample_data" / "repo"
@@ -179,3 +181,30 @@ def test_code_line_citation_renders_in_the_documented_form() -> None:
     chunks = chunk_units(parse(path.name, path.read_bytes()), max_chars=200)
 
     assert all(re.fullmatch(r"analyze\.py:\d+-\d+", c.span.render()) for c in chunks)
+
+
+@pytest.mark.parametrize("filename", ["big.txt", "big.py", "big.md"])
+def test_no_addressing_scheme_escapes_the_chunk_budget(filename: str) -> None:
+    """`_split_lines` only ever broke *between* lines, so the budget was unenforced for
+    everything line-addressed: a minified bundle or a single-line 10 MB .txt became one
+    chunk, embedded as one string and returned whole. Markdown escaped it only because
+    `_pack` has the character fallback and `_split_lines` did not."""
+    one_line = "x" * (MAX_CHUNK_CHARS * 6)
+    chunks = chunk_units(parse(filename, one_line.encode(), media_type_for(filename)))
+
+    assert chunks, "nothing was produced"
+    largest = max(len(chunk.text) for chunk in chunks)
+    assert largest <= MAX_CHUNK_CHARS, f"{filename}: a {largest}-character chunk got through"
+
+
+def test_a_sliced_line_still_cites_the_line_it_came_from() -> None:
+    """The span has to stay true through the slicing, or the citation points at a position
+    the text is not at."""
+    text = "first line\n" + "y" * (MAX_CHUNK_CHARS * 3) + "\nlast line\n"
+    chunks = chunk_units(parse("wide.txt", text.encode(), media_type_for("wide.txt")))
+
+    slices = [chunk for chunk in chunks if set(chunk.text) == {"y"}]
+    assert len(slices) >= 3
+    for chunk in slices:
+        assert chunk.span.locator.line_start == 2
+        assert chunk.span.locator.line_end == 2

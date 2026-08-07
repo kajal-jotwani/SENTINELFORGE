@@ -32,7 +32,10 @@ class Locator(BaseModel):
 
     kind: LocatorKind
     page: int | None = Field(default=None, ge=1)
-    section: str | None = None
+    # Bounded because it is document content, not metadata: for markdown the section *is*
+    # the heading text, so an unbounded field lets an author put a paragraph of prose
+    # anywhere a citation is rendered.
+    section: str | None = Field(default=None, max_length=200)
     line_start: int | None = Field(default=None, ge=1)
     line_end: int | None = Field(default=None, ge=1)
 

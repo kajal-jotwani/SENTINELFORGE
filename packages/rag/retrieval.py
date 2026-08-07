@@ -249,17 +249,30 @@ def _guarantee_top_hits(
 
     Reserving one slot per retriever bounds that. Ordering is otherwise untouched, and at
     most two results are displaced.
+
+    Placed at the *end* of the window, which is what "into the returned window" means and is
+    not what this did: prepending put it at rank 1, so a chunk RRF ranked ninth was returned
+    first, ahead of one both retrievers agreed on and with a lower `score` than the result
+    below it. `results` is supposed to be ordered by `score` — a client that re-sorted got a
+    different answer than the server presented, and a document needed to win one retriever's
+    top slot for one query to become the leading citation.
     """
     ordered = list(fused)
     scores = dict(fused)
     present = {chunk_id for chunk_id, _ in ordered[:k]}
 
+    # Decided against the window that *would* have been returned, then applied once. Applying
+    # them one at a time makes each promotion displace the previous one out of the window.
+    promoted: list[str] = []
     for ranking in rankings:
-        if not ranking or ranking[0] in present:
-            continue
-        promoted = ranking[0]
-        ordered = [(promoted, scores.get(promoted, 0.0))] + [
-            entry for entry in ordered if entry[0] != promoted
-        ]
-        present = {chunk_id for chunk_id, _ in ordered[:k]}
-    return ordered
+        if ranking and ranking[0] not in present and ranking[0] not in promoted:
+            promoted.append(ranking[0])
+    if not promoted:
+        return ordered
+
+    rest = [entry for entry in ordered if entry[0] not in promoted]
+    keep = max(k - len(promoted), 0)
+    tail = [(chunk_id, scores.get(chunk_id, 0.0)) for chunk_id in promoted]
+    # The last slots of the window. A promoted hit that was outside the window necessarily
+    # scores at or below the k-th, so putting it here also keeps `results` ordered by `score`.
+    return [*rest[:keep], *tail, *rest[keep:]]
