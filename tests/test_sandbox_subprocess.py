@@ -233,11 +233,17 @@ async def test_a_stderr_flood_is_capped_too(
     assert len(result.stderr) <= FAST.max_output_bytes
 
 
-async def test_output_captured_before_a_timeout_is_reported(
-    strict_backend: SubprocessBackend, workspace: Workspace
-) -> None:
-    """ "Report partial failures": the logs from a run that hung are the useful ones."""
-    result = await run(strict_backend, workspace, "partial.py")
+async def test_output_captured_before_a_timeout_is_reported(workspace: Workspace) -> None:
+    """ "Report partial failures": the logs from a run that hung are the useful ones.
+
+    Its own budget, between the two others. `partial.py` prints and then sleeps for 120 s,
+    so the clock has to fire *after* the print and well before the sleep ends — and 8 s is
+    not reliably after the print on a box still recovering from the fork-bomb test that runs
+    a few cases earlier.
+    """
+    backend = SubprocessBackend(FAST.model_copy(update={"wall_timeout_s": 15}))
+    result = await run(backend, workspace, "partial.py")
+
     assert result.status is ExecutionStatus.TIMEOUT
     assert "progress before the hang" in result.stdout
 

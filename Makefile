@@ -2,7 +2,7 @@
 .PHONY: help install dev lint typecheck test eval check clean openapi web
 
 PY := uv run
-SRC := packages services tests
+SRC := packages services tests eval
 
 help:
 	@echo "install    install dependencies (Python 3.12 via uv)"
@@ -34,11 +34,7 @@ test:
 	$(PY) pytest -q
 
 eval:
-	@if [ -f eval/questions.yaml ]; then \
-		$(PY) python -m eval.runner; \
-	else \
-		echo "eval: no question set yet (issue #30) — skipping"; \
-	fi
+	$(PY) python -m eval.runner
 
 check: lint typecheck test eval
 
