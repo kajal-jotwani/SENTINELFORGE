@@ -183,12 +183,18 @@ async def test_a_memory_bomb_fails_inside_the_child(
 async def test_a_cpu_spin_is_killed(
     strict_backend: SubprocessBackend, workspace: Workspace
 ) -> None:
+    """Which limit fired, not how many seconds it took. Elapsed time measured from outside
+    the event loop includes however long the rest of the suite starved it — 42 s for an 8 s
+    budget, on this machine, which is a fact about the host and not about the control."""
     started = time.monotonic()
     result = await run(strict_backend, workspace, "spin.py")
-    elapsed = time.monotonic() - started
 
     assert result.status in {ExecutionStatus.KILLED, ExecutionStatus.TIMEOUT}
-    assert elapsed < STRICT.wall_timeout_s + 5
+    assert any(
+        violation == "wall_timeout" or violation.startswith("signal_")
+        for violation in result.violations
+    ), f"the run ended without naming a limit: {result.violations}"
+    assert time.monotonic() - started < 90, "an uncontained spin never returns"
 
 
 async def test_a_file_size_limit_stops_a_disk_filler(
@@ -255,14 +261,23 @@ async def test_python_means_the_interpreter_this_server_runs_on(
     assert "pytest" in (result.stdout + result.stderr)
 
 
-def test_resolving_the_interpreter_cannot_introduce_a_new_program() -> None:
-    """It runs after the allowlist check, so it must only ever rewrite `python` itself."""
+def test_resolving_a_program_never_changes_which_program_it_is() -> None:
+    """The invariant, not the list: it runs after the allowlist check, so a rewrite that
+    changed the basename would reach a program the policy already refused."""
     from packages.sandbox.backends.subprocess_backend import resolve_interpreter
 
-    assert resolve_interpreter("python") == sys.executable
-    assert resolve_interpreter("python3") == sys.executable
-    for untouched in ("pytest", "node", "ls", "cat", "pythonic-tool"):
-        assert resolve_interpreter(untouched) == untouched
+    for name in ("python", "python3", "pytest", "node", "ls", "cat", "sh", "curl"):
+        assert Path(resolve_interpreter(name)).name in {name, Path(sys.executable).name}
+
+
+def test_the_test_runner_resolves_to_the_one_with_the_project_installed() -> None:
+    """A bare `pytest` on the child's fixed PATH is exit 127 — "command not found" rendered
+    as a failing test run, which is the least informative result the sandbox can produce."""
+    from packages.sandbox.backends.subprocess_backend import resolve_interpreter
+
+    resolved = Path(resolve_interpreter("pytest"))
+    assert resolved.parent == Path(sys.executable).parent, "not the project's test runner"
+    assert resolved.is_file()
 
 
 async def test_no_secret_from_the_parent_reaches_the_child(
