@@ -14,20 +14,21 @@ thing that gets written.
 
 import sqlite3
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from packages.core.errors import NotFoundError, PolicyViolationError
+from packages.core.errors import ApprovalRequiredError, NotFoundError, PolicyViolationError
 from packages.core.types import Severity
 
 from .approvals import Action, ApprovalStore
 from .audit import AuditLog, EventKind
 from .backends.subprocess_backend import ExecutionStatus, SandboxResult, SubprocessBackend
-from .policy import Limits, RiskClass, classify
+from .policy import Limits, RiskClass, check_writable, classify
 from .secrets import redact
 from .secrets import scan as scan_secrets
-from .workspace import Workspace
+from .workspace import Workspace, write_regular_file
 
 
 class Proposal(BaseModel):
@@ -212,12 +213,48 @@ class SandboxService:
 
         proposal = self.get(patch_id)
 
-        with self.approvals.consume(approval_token, Action.APPLY_PATCH, proposal.unified_diff):
+        # The consent check is entered on its own, so only *its* failure is recorded as a
+        # refusal — a validation error inside the body is a different event. A refused apply
+        # left no trace at all before this, so a token being brute-forced, replayed or aimed
+        # at the wrong diff was invisible in the trail that exists to show exactly that.
+        consent = ExitStack()
+        try:
+            consent.enter_context(
+                self.approvals.consume(
+                    approval_token, Action.APPLY_PATCH, proposal.unified_diff, task_id=task_id
+                )
+            )
+        except ApprovalRequiredError as exc:
+            self.audit.record(
+                EventKind.APPROVAL_REFUSED,
+                {"patch_id": patch_id, "reason": exc.message},
+                task_id=task_id,
+                severity=Severity.HIGH,
+            )
+            raise
+
+        with consent:
             validated = validate(proposal.unified_diff, self._read_repo_file)
+
+            # Every target resolved and checked before any of them is written. Two reasons,
+            # and the first one was a real hole: `Workspace.write` applies `check_writable`
+            # and this path did not, so the policy was enforced on the disposable copy and
+            # absent on the repository it exists to protect — `conftest.py` is on the
+            # protected list, and a `conftest.py` written here is imported by the next
+            # `pytest` run on the host. Second, `patching.render` is all-or-nothing and this
+            # loop was not: a target that raised halfway left the earlier files on disk with
+            # the token already spent.
+            for path in validated.files:
+                check_writable(path)
+                self._resolve_repo_path(path)  # containment, before anything is opened
+
             for path, content in validated.files.items():
-                target = self._resolve_repo_path(path)
+                # The *unresolved* path, so O_NOFOLLOW can see a symlink. `_resolve_repo_path`
+                # returns where a link points, and writing there rewrote whatever it aimed at
+                # while the audit event named the link.
+                target = self.repo_root / path
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(content, encoding="utf-8")
+                write_regular_file(target, content, named=path, inside="repository")
 
             self.audit.record(
                 EventKind.PATCH_APPLIED,

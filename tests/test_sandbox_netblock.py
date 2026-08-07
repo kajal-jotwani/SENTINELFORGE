@@ -205,3 +205,36 @@ async def test_output_captured_from_the_sandbox_can_be_redacted(
 
     assert leaked in result.stdout
     assert leaked not in redact(result.stdout)
+
+
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "GROQ_API_KEY={value}",
+        "MY_API_KEY={value}",
+        "DB_PASSWORD={value}",
+        "SECRET_TOKEN={value}",
+        'ANTHROPIC_API_KEY = "{value}"',
+        "aws_secret_access_key={value}",
+    ],
+)
+def test_the_prefixed_spelling_of_a_credential_name_is_still_a_credential(
+    assignment: str,
+) -> None:
+    """The pattern required a word boundary before the keyword, and an underscore is a word
+    character — so `api_key=` was caught and `GROQ_API_KEY=`, the spelling every real key
+    actually arrives in, was not.
+
+    This is the backstop for the hardcoded-credential disqualifier, and it was missing the
+    one shape that matters.
+    """
+    value = "w" * 40
+    text = assignment.format(value=value)
+    assert scan(text), f"{assignment} was not recognised as a credential"
+    assert value not in redact(text)
+
+
+def test_a_name_that_merely_mentions_a_limit_is_not_a_credential() -> None:
+    """The looser prefix must not turn every constant into a finding."""
+    for benign in ("PASSWORD_MIN_LENGTH = 16", "TOKEN_BUCKET_SIZE = 32", "api_key_field = 'name'"):
+        assert not scan(benign), f"{benign!r} was flagged"

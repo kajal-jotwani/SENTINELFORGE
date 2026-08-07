@@ -44,12 +44,22 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("bearer credential", re.compile(r"\b[Bb]earer\s+[A-Za-z0-9._~+/-]{20,}")),
     ("url with credentials", re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s:/@]+:[^\s:/@]+@")),
+    (
+        "aws secret access key",
+        re.compile(r"(?i)aws.{0,20}secret.{0,24}[:=]\s*[\"']?([A-Za-z0-9/+=]{40})"),
+    ),
     # An assignment whose name says secret and whose value is long enough to be one. This is
     # the catch-all that survives a vendor nobody has heard of yet.
+    #
+    # `\w*` rather than `\b` in front, and it is the difference between working and not:
+    # `\b` requires a non-word character before the keyword, and the commonest spelling of
+    # all — `GROQ_API_KEY=` — has an underscore there. Measured: `api_key=…` was caught and
+    # `GROQ_API_KEY=…`, `MY_API_KEY=…`, `DB_PASSWORD=…` were not, so the backstop for the
+    # hardcoded-credential disqualifier did not fire on the one shape a real key arrives in.
     (
         "credential assignment",
         re.compile(
-            r"(?i)\b(?:api[_-]?key|secret|token|password|passwd|credential)\b"
+            r"(?i)\w*(?:api[_-]?key|secret|token|password|passwd|credential)\w*"
             r"\s*[:=]\s*[\"']?([A-Za-z0-9_\-./+]{16,})[\"']?"
         ),
     ),

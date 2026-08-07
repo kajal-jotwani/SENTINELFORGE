@@ -39,9 +39,56 @@ EXCLUDED = frozenset(
         ".mypy_cache",
         ".ruff_cache",
         ".pytest_cache",
-        ".env",
     }
 )
+
+# `.env` and everything beside it. Excluding the exact name only left `.env.local` and
+# `.env.production` — the two spellings a real deployment actually uses — copied into a
+# directory a sandboxed command can read.
+EXCLUDED_PREFIXES = (".env",)
+
+
+def _copy_regular_files_only(
+    source: str, destination: str, *, follow_symlinks: bool = True
+) -> None:
+    """Copy a regular file; skip anything else rather than blocking on it.
+
+    `shutil.copytree`'s default opens the source, so a FIFO left in the repository blocks
+    until someone writes to it and a device node copies whatever it yields. Neither is source
+    code, and either one turns every subsequent run into a failure with no obvious cause.
+    """
+    if not os.path.isfile(source) or os.path.islink(source):
+        return
+    shutil.copy2(source, destination, follow_symlinks=False)
+
+
+def write_regular_file(target: Path, content: str, *, named: str, inside: str) -> None:
+    """Write a file, refusing to write *through* a symlink.
+
+    `O_NOFOLLOW` is what closes the window between a containment check and the open: a
+    symlink planted in between is refused by the kernel rather than by a check that has
+    already run. It has to be given the unresolved path — `resolve()` returns where the link
+    points, so opening that would follow it and O_NOFOLLOW would never see one.
+
+    Shared by the workspace and by the real-repository write, because the two had drifted:
+    the copy refused this and the repository did not, which is the wrong way round.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+    try:
+        descriptor = os.open(target, flags, 0o600)
+    except OSError as exc:
+        # ELOOP is the kernel refusing to follow a symlink. Anything else is a real
+        # filesystem error and should not be reported as a policy violation.
+        if exc.errno == errno.ELOOP:
+            raise PolicyViolationError(
+                f"{named!r} is a symlink and will not be written through",
+                hint=f"a patch may only write regular files inside the {inside}",
+                detail=str(exc),
+            ) from exc
+        raise
+
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(content)
 
 
 class Workspace:
@@ -77,7 +124,13 @@ class Workspace:
         # live escape into the workspace; *following* it would copy /etc/passwd's contents
         # in under an innocuous filename, which is a disclosure rather than an escape. The
         # sandbox operates on regular files only.
-        shutil.copytree(self.source, self.path, symlinks=True, ignore=self._ignore)
+        shutil.copytree(
+            self.source,
+            self.path,
+            symlinks=True,
+            ignore=self._ignore,
+            copy_function=_copy_regular_files_only,
+        )
         for path in list(self.path.rglob("*")):
             if path.is_symlink():
                 path.unlink()
@@ -85,7 +138,7 @@ class Workspace:
 
     @staticmethod
     def _ignore(directory: str, names: list[str]) -> set[str]:
-        return {name for name in names if name in EXCLUDED}
+        return {name for name in names if name in EXCLUDED or name.startswith(EXCLUDED_PREFIXES)}
 
     def grant_to(self, uid: int, gid: int) -> None:
         """Hand the copy to the unprivileged uid the sandbox will execute as.
@@ -137,22 +190,7 @@ class Workspace:
         target = self.path / relative
         target.parent.mkdir(parents=True, exist_ok=True)
 
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
-        try:
-            descriptor = os.open(target, flags, 0o600)
-        except OSError as exc:
-            # ELOOP is the kernel refusing to follow a symlink. Anything else is a real
-            # filesystem error and should not be reported as a policy violation.
-            if exc.errno == errno.ELOOP:
-                raise PolicyViolationError(
-                    f"{relative!r} is a symlink and will not be written through",
-                    hint="a patch may only write regular files inside the workspace",
-                    detail=str(exc),
-                ) from exc
-            raise
-
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(content)
+        write_regular_file(target, content, named=relative, inside="workspace")
         return target
 
     def read(self, relative: str) -> str:
