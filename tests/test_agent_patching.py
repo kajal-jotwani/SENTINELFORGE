@@ -228,3 +228,31 @@ def test_a_validated_patch_applies_through_the_workspace(repo: Path, tmp_path: P
 
         assert "must not be empty" in workspace.read("textstats/analyze.py")
         assert (repo / "textstats" / "analyze.py").read_text() == ORIGINAL
+
+
+def test_a_file_that_cannot_be_read_is_not_treated_as_absent() -> None:
+    """The `/dev/null` guard asks the reader whether the file exists. Treating *every*
+    exception as "absent" reopened the hole it was added to close: a latin-1 `.py` or a
+    `.json` with non-UTF-8 bytes raises `UnicodeDecodeError`, and the file was then replaced
+    by a diff showing only additions — 500 lines destroyed with nothing in the approved diff
+    saying so.
+
+    A file that exists but cannot be read is still a file that exists.
+    """
+
+    def undecodable(_path: str) -> str:
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    creating = "--- /dev/null\n+++ b/legacy.py\n@@ -0,0 +1,1 @@\n+import os\n"
+    with pytest.raises(PatchValidationError, match="already exists"):
+        validate(creating, undecodable)
+
+
+def test_a_genuinely_new_file_is_still_creatable() -> None:
+    """The other direction: failing closed must not stop the create flow."""
+
+    def missing(path: str) -> str:
+        raise FileNotFoundError(path)
+
+    creating = "--- /dev/null\n+++ b/brand_new.py\n@@ -0,0 +1,1 @@\n+x = 1\n"
+    assert validate(creating, missing).files == {"brand_new.py": "x = 1\n"}

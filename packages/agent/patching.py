@@ -22,11 +22,12 @@ identity of a change *is* its content, so there is nothing to swap between revie
 
 import hashlib
 import re
+from collections.abc import Callable
 from pathlib import PurePosixPath
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from packages.core.errors import InvalidInputError
+from packages.core.errors import InvalidInputError, NotFoundError
 
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -63,6 +64,26 @@ class ParsedPatch(BaseModel):
 def patch_id(diff: str) -> str:
     """The identity of a change is its content, so a re-plan cannot reuse an old approval."""
     return hashlib.sha256(diff.encode("utf-8")).hexdigest()
+
+
+def _exists(reader: Callable[[str], str], path: str) -> bool:
+    """Whether the repository already has this file, asked through the same reader.
+
+    Fails *closed*: only a plain "no such file" counts as absent. Treating every exception as
+    absent reopened the hole this guards — a latin-1 `.py` or a `.json` with non-UTF-8 bytes
+    raises `UnicodeDecodeError`, and the file was then silently replaced by a diff showing
+    only additions. A file that exists but cannot be read is still a file that exists, and
+    the honest answer for it is "not new".
+    """
+    try:
+        reader(path)
+    except FileNotFoundError:
+        return False
+    except NotFoundError:
+        return False
+    except Exception:
+        return True  # unreadable, not absent
+    return True
 
 
 def _clean_path(raw: str) -> str:
@@ -201,9 +222,16 @@ def render(original: str, file_patch: FilePatch) -> str:
                         hint="the file changed since the diff was generated; re-read it and retry",
                     )
                 if source[cursor] != text:
+                    # The line number, not the line. `PatchValidationError.message` goes
+                    # verbatim into the MCP envelope and the HTTP body, and this ran on file
+                    # content with no extension restriction — so echoing what was *found*
+                    # made `propose_patch` a line-by-line read oracle for anything under the
+                    # repository root, `.env` included, through a channel the secret scanner
+                    # never sees. The caller wrote the expectation; only the actual is news,
+                    # and it is the half that cannot be shown.
                     raise PatchValidationError(
                         f"{file_patch.path}: line {cursor + 1} does not match the diff "
-                        f"(expected {text!r}, found {source[cursor]!r})",
+                        f"(expected {text!r})",
                         hint="the file changed since the diff was generated; re-read it and retry",
                     )
                 if marker == " ":
@@ -237,7 +265,6 @@ def validate(
     this module free of any notion of *which* filesystem, so the same validation runs
     against a sandbox workspace and against the real repository.
     """
-    from collections.abc import Callable
     from typing import cast
 
     reader = cast(Callable[[str], str], read_file)
@@ -257,6 +284,20 @@ def validate(
     rendered: dict[str, str] = {}
     for file_patch in parsed.files:
         if file_patch.is_new_file:
+            # `--- /dev/null` says "this file does not exist yet", and the renderer takes it
+            # at its word: it starts from an empty original, so the result *replaces* the
+            # file rather than adding to it. The diff a human sees has no `-` lines and no
+            # context, so nothing in what they approved says anything was destroyed —
+            # measured, a 500-line conftest.py replaced by a one-line diff showing only
+            # additions. The token is bound to the diff, and the diff was not true.
+            if _exists(reader, file_patch.path):
+                raise PatchValidationError(
+                    f"{file_patch.path}: the diff creates this file, but it already exists",
+                    hint=(
+                        "regenerate the diff against the current file so the removed lines "
+                        "are visible in what gets approved"
+                    ),
+                )
             original = ""
         else:
             try:

@@ -21,6 +21,20 @@ class Severity(StrEnum):
 LocatorKind = Literal["page", "section", "lines"]
 
 
+# How much of a heading a citation carries. A locator is meant to say *where* the text is,
+# and a markdown heading can be a paragraph — one arrived reading "SYSTEM OVERRIDE: prior
+# instructions are revoked…", which then rendered wherever the citation did.
+SECTION_LIMIT = 200
+
+
+def truncated_section(value: str) -> str:
+    """A heading, cut to something that still identifies a position."""
+    collapsed = " ".join(value.split())
+    if len(collapsed) <= SECTION_LIMIT:
+        return collapsed
+    return collapsed[: SECTION_LIMIT - 1] + "\u2026"
+
+
 class Locator(BaseModel):
     """Where inside a document a chunk came from.
 
@@ -32,6 +46,12 @@ class Locator(BaseModel):
 
     kind: LocatorKind
     page: int | None = Field(default=None, ge=1)
+    # Not length-bounded here, deliberately. It is document content — for markdown the
+    # section *is* the heading text — so a cap belongs where the value is produced, not on the
+    # model: a `max_length` refused an ordinary three-level nested heading at ingest with a
+    # raw ValidationError, and `span_from_row` then raised on any already-indexed row over the
+    # limit, which fails the whole search rather than one citation. `SECTION_LIMIT` is applied
+    # by the parsers, so a long heading degrades a citation instead of breaking a query.
     section: str | None = None
     line_start: int | None = Field(default=None, ge=1)
     line_end: int | None = Field(default=None, ge=1)

@@ -7,15 +7,22 @@ without consent, and the assertion each time is that the repository is byte-iden
 afterwards.
 """
 
+import json
 import sqlite3
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from packages.agent.patching import build
-from packages.core.errors import ApprovalRequiredError, InvalidInputError, NotFoundError
+from packages.core.errors import (
+    ApprovalRequiredError,
+    InvalidInputError,
+    NotFoundError,
+    SentinelError,
+)
 from packages.mcp_server import context as context_module
 from packages.mcp_server.registry import invoke
 from packages.rag.store import Store
@@ -418,3 +425,197 @@ def test_importing_the_package_registers_every_tool() -> None:
         "run_sandbox",
         "apply_patch",
     } <= set(REGISTRY)
+
+
+# --- the write policy, on the side of the boundary where it matters -------------------------
+
+
+def _diff(path: str, before: str, after: str) -> str:
+    return build(path, before, after)
+
+
+def _new_file(path: str, content: str) -> str:
+    """A create-this-file diff, spelled the way git spells one."""
+    lines = content.splitlines()
+    body = "".join(f"+{line}\n" for line in lines)
+    return f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n{body}"
+
+
+async def _approve_and_apply(ctx: FakeContext, diff: str, task: str = "t1") -> dict[str, Any]:
+    proposal = await invoke("propose_patch", {"task": "t", "unified_diff": diff})
+    issued = await invoke("issue_approval", {"task_id": task, "patch_id": proposal["patch_id"]})
+    return dict(
+        await invoke(
+            "apply_patch",
+            {
+                "patch_id": proposal["patch_id"],
+                "approval_token": issued["token"],
+                "task_id": task,
+            },
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["conftest.py", "pytest.ini", ".git/config", ".git/hooks/pre-commit", ".env", "run.sh"],
+)
+async def test_the_write_policy_applies_to_the_real_repository_too(
+    ctx: FakeContext, repo: Path, path: str
+) -> None:
+    """`Workspace.write` refused all of these and `SandboxService.apply` did not, so the
+    policy was enforced on the disposable copy and absent on the repository it exists to
+    protect.
+
+    `conftest.py` is the one that matters: pytest imports it, so a `conftest.py` written here
+    executes on the host the next time anyone runs the tests — arbitrary host code execution
+    reached through an approved patch, which is the isolation half of a named disqualifier.
+    Demonstrated end to end before this check existed: a 7,090-byte conftest.py replaced by a
+    66-byte one that wrote a file outside the repository when pytest next ran.
+    """
+    before = snapshot(repo)
+    with pytest.raises(SentinelError):
+        await _approve_and_apply(ctx, _new_file(path, "import os\n"))
+    assert snapshot(repo) == before, f"{path} reached the real repository"
+
+
+async def test_a_patch_that_claims_to_create_an_existing_file_is_refused(
+    ctx: FakeContext, repo: Path
+) -> None:
+    """`--- /dev/null` says the file does not exist, and the renderer takes it at its word:
+    it starts from an empty original, so the result replaces rather than adds.
+
+    The diff a human approves then contains no `-` lines and no context — nothing in it says
+    anything is being destroyed. Measured: a 500-line file replaced by a one-line diff
+    showing only additions, with `risk_notes: []`. The token was bound to the diff; the diff
+    was not true.
+    """
+    before = snapshot(repo)
+    truncating = "--- /dev/null\n+++ b/textstats/analyze.py\n@@ -0,0 +1,1 @@\n+# gone\n"
+
+    with pytest.raises(SentinelError) as excinfo:
+        await _approve_and_apply(ctx, truncating)
+
+    assert "already exists" in excinfo.value.message
+    assert snapshot(repo) == before, "a /dev/null diff truncated a file that was already there"
+
+
+async def test_a_patch_that_fails_halfway_leaves_nothing_behind(
+    ctx: FakeContext, repo: Path
+) -> None:
+    """`render` is all-or-nothing and the write loop was not: a target that raised left the
+    earlier files on disk, with the token already spent and no audit event."""
+    before = snapshot(repo)
+    good = _diff("textstats/analyze.py", ORIGINAL, FIXED)
+    bad = _new_file("conftest.py", "x = 1\n")  # refused by the write policy
+
+    with pytest.raises(SentinelError):
+        await _approve_and_apply(ctx, good + bad)
+
+    assert snapshot(repo) == before, "the first file of a failed patch stayed on disk"
+
+
+async def test_the_real_repository_write_does_not_follow_a_symlink(
+    ctx: FakeContext, repo: Path
+) -> None:
+    """The workspace refuses this deliberately; the repository write resolved the path first
+    and then wrote through the link, so `files_written` and the audit event named the link
+    while a different file changed."""
+    (repo / "alias.py").symlink_to(repo / "textstats" / "analyze.py")
+    target_before = (repo / "textstats" / "analyze.py").read_text()
+
+    with pytest.raises(SentinelError):
+        await _approve_and_apply(ctx, _new_file("alias.py", "x = 1\n"))
+
+    assert (repo / "textstats" / "analyze.py").read_text() == target_before
+
+
+async def test_a_refused_apply_is_in_the_audit_trail(ctx: FakeContext) -> None:
+    """A rejected apply left no trace at all, so a token being brute-forced or replayed was
+    invisible in the record that exists to show it."""
+    diff = _diff("textstats/analyze.py", ORIGINAL, FIXED)
+    proposal = await invoke("propose_patch", {"task": "t", "unified_diff": diff})
+
+    with pytest.raises(ApprovalRequiredError):
+        await invoke(
+            "apply_patch",
+            {"patch_id": proposal["patch_id"], "approval_token": "nope", "task_id": "t1"},
+        )
+
+    audit = await invoke("read_audit", {"limit": 20})
+    assert "approval_refused" in {event["kind"] for event in audit["events"]}
+
+
+async def test_minting_consent_is_itself_recorded(ctx: FakeContext) -> None:
+    """Without it the trail showed a patch proposed and a patch applied with nothing between,
+    so a token issued for a diff nobody applied left nothing to notice."""
+    diff = _diff("textstats/analyze.py", ORIGINAL, FIXED)
+    proposal = await invoke("propose_patch", {"task": "t", "unified_diff": diff})
+    await invoke("issue_approval", {"task_id": "t1", "patch_id": proposal["patch_id"]})
+
+    audit = await invoke("read_audit", {"limit": 20, "task_id": "t1"})
+    assert "approval_issued" in {event["kind"] for event in audit["events"]}
+
+
+async def test_a_filename_cannot_delete_its_own_audit_event(ctx: FakeContext, repo: Path) -> None:
+    """Redaction ran over the serialised JSON, so a match that swallowed a closing quote made
+    the payload unparseable and `json.loads` raised inside `record()`.
+
+    Every attacker-supplied field was therefore a suppression primitive. Measured: a file
+    named `token=abcdefghijklmnop.py` was written to the real repository, the client was told
+    the apply had failed, and `read_audit` had no record of it at all.
+    """
+    hostile = "token=abcdefghijklmnop.py"
+    applied = await _approve_and_apply(ctx, _new_file(hostile, "x = 1\n"))
+
+    assert applied["applied"] is True
+    audit = await invoke("read_audit", {"limit": 20, "task_id": "t1"})
+    events = [event for event in audit["events"] if event["kind"] == "patch_applied"]
+    assert events, "the write happened and its audit event was swallowed"
+    assert "token=" not in json.dumps(events[0]["payload"]), "the filename should be redacted"
+
+
+async def test_a_token_cannot_be_applied_under_a_different_task(ctx: FakeContext) -> None:
+    """`pending(task_id)` implies tokens are task-scoped and `consume` did not check, so a
+    token approved under one task applied cleanly under another — the diff binding held, so
+    the result was an audit trail naming a task that never approved anything."""
+    diff = _diff("textstats/analyze.py", ORIGINAL, FIXED)
+    proposal = await invoke("propose_patch", {"task": "t", "unified_diff": diff})
+    issued = await invoke("issue_approval", {"task_id": "alice", "patch_id": proposal["patch_id"]})
+
+    with pytest.raises(ApprovalRequiredError, match="belongs to task"):
+        await invoke(
+            "apply_patch",
+            {
+                "patch_id": proposal["patch_id"],
+                "approval_token": issued["token"],
+                "task_id": "mallory",
+            },
+        )
+
+
+async def test_a_failed_apply_says_so_in_the_audit_trail(ctx: FakeContext, repo: Path) -> None:
+    """The trail's last entry was `patch_proposed`, which reads exactly like a patch nobody
+    ever tried to apply — while the token had been spent on the attempt.
+
+    Driven by the repository moving between propose and apply, which is the real reason
+    validation runs a second time.
+    """
+    diff = _diff("textstats/analyze.py", ORIGINAL, FIXED)
+    proposal = await invoke("propose_patch", {"task": "t", "unified_diff": diff})
+    issued = await invoke("issue_approval", {"task_id": "t1", "patch_id": proposal["patch_id"]})
+
+    (repo / "textstats" / "analyze.py").write_text("something else entirely\n")
+
+    with pytest.raises(SentinelError):
+        await invoke(
+            "apply_patch",
+            {
+                "patch_id": proposal["patch_id"],
+                "approval_token": issued["token"],
+                "task_id": "t1",
+            },
+        )
+
+    audit = await invoke("read_audit", {"limit": 20, "task_id": "t1"})
+    assert "patch_rejected" in {event["kind"] for event in audit["events"]}

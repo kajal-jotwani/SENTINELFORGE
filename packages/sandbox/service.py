@@ -14,20 +14,22 @@ thing that gets written.
 
 import sqlite3
 import uuid
+from contextlib import ExitStack, suppress
 from pathlib import Path
+from typing import IO
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from packages.core.errors import NotFoundError, PolicyViolationError
+from packages.core.errors import ApprovalRequiredError, NotFoundError, PolicyViolationError
 from packages.core.types import Severity
 
 from .approvals import Action, ApprovalStore
 from .audit import AuditLog, EventKind
 from .backends.subprocess_backend import ExecutionStatus, SandboxResult, SubprocessBackend
-from .policy import Limits, RiskClass, classify
+from .policy import Limits, RiskClass, check_writable, classify
 from .secrets import redact
 from .secrets import scan as scan_secrets
-from .workspace import Workspace
+from .workspace import Workspace, open_regular_file, truncate_and_write
 
 
 class Proposal(BaseModel):
@@ -73,6 +75,12 @@ class SandboxService:
         from packages.agent.patching import validate
 
         validated = validate(unified_diff, self._read_repo_file)
+        # Also checked here, not only at apply. `apply` is where it has to hold, but a
+        # proposal for a path the write policy will refuse would otherwise be shown to a
+        # human, approved, and rejected afterwards — asking for consent for something that
+        # was never going to happen.
+        for path in validated.files:
+            check_writable(path)
         risks = self._risk_notes(unified_diff, validated.touched_files)
 
         proposal = Proposal(
@@ -212,12 +220,42 @@ class SandboxService:
 
         proposal = self.get(patch_id)
 
-        with self.approvals.consume(approval_token, Action.APPLY_PATCH, proposal.unified_diff):
-            validated = validate(proposal.unified_diff, self._read_repo_file)
-            for path, content in validated.files.items():
-                target = self._resolve_repo_path(path)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(content, encoding="utf-8")
+        # The consent check is entered on its own, so only *its* failure is recorded as a
+        # refusal — a validation error inside the body is a different event. A refused apply
+        # left no trace at all before this, so a token being brute-forced, replayed or aimed
+        # at the wrong diff was invisible in the trail that exists to show exactly that.
+        consent = ExitStack()
+        try:
+            consent.enter_context(
+                self.approvals.consume(
+                    approval_token, Action.APPLY_PATCH, proposal.unified_diff, task_id=task_id
+                )
+            )
+        except ApprovalRequiredError as exc:
+            self.audit.record(
+                EventKind.APPROVAL_REFUSED,
+                {"patch_id": patch_id, "reason": exc.message},
+                task_id=task_id,
+                severity=Severity.HIGH,
+            )
+            raise
+
+        with consent:
+            try:
+                validated = validate(proposal.unified_diff, self._read_repo_file)
+                self._write_all(validated.files)
+            except Exception as exc:
+                # Every outcome is recorded, not only the happy one. A failure used to leave
+                # a spent token, possibly a half-written repository, and an audit trail whose
+                # last entry said `patch_proposed` — indistinguishable from a patch nobody
+                # ever tried to apply.
+                self.audit.record(
+                    EventKind.PATCH_REJECTED,
+                    {"patch_id": patch_id, "reason": str(exc), "error": type(exc).__name__},
+                    task_id=task_id,
+                    severity=Severity.HIGH,
+                )
+                raise
 
             self.audit.record(
                 EventKind.PATCH_APPLIED,
@@ -226,6 +264,53 @@ class SandboxService:
                 severity=Severity.MEDIUM,
             )
             return sorted(validated.files)
+
+    def _write_all(self, files: dict[str, str]) -> None:
+        """Write the whole set, with every detectable failure moved in front of the first byte.
+
+        Three passes, in this order, because each one used to fail after something had already
+        been written:
+
+        1. **Policy and containment for every path.** Its absence here was the real hole:
+           `Workspace.write` applied `check_writable` and this path did not, so the rule was
+           enforced on the disposable copy and gone on the repository it protects —
+           `conftest.py` is on the protected list, and one written here is imported by the
+           next `pytest` on the host. Run as a pre-pass rather than interleaved, or a refusal
+           on the third file leaves the first two created and empty.
+        2. **Encode everything.** A string that cannot be encoded would otherwise raise with
+           earlier files already rewritten.
+        3. **Open every target, then write.** `O_TRUNC` truncates at *open*, so opening and
+           writing in one pass emptied every earlier file when a later open failed.
+
+        What this does **not** promise: a write that fails mid-set — a full disk, an I/O
+        error — leaves earlier files rewritten and the failing one short. Nothing short of a
+        journal fixes that, and the `patch_rejected` audit event says which patch was in
+        flight when it happened.
+        """
+        for path in files:
+            check_writable(path)
+            self._resolve_repo_path(path)  # containment, before anything is opened
+
+        encoded = {path: content.encode("utf-8") for path, content in files.items()}
+
+        handles: list[tuple[IO[bytes], bytes]] = []
+        try:
+            for path, data in encoded.items():
+                # The *unresolved* path, so O_NOFOLLOW can see a symlink: `_resolve_repo_path`
+                # returns where a link points, and writing there rewrote whatever it aimed at
+                # while the audit event named the link.
+                target = self.repo_root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                handles.append((open_regular_file(target, named=path, inside="repository"), data))
+
+            for handle, data in handles:
+                truncate_and_write(handle, data)
+        finally:
+            for handle, _ in handles:
+                # Suppressed: a close() that raises here would replace the exception that
+                # actually stopped the apply, and `patch_rejected` would name the wrong cause.
+                with suppress(OSError):
+                    handle.close()
 
     # --- repository access ---------------------------------------------------------
 

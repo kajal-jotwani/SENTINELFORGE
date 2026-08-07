@@ -180,6 +180,10 @@ class Answer(BaseModel):
     citations: list[Citation]
     quarantined_count: int
     notice: str | None
+    # The withheld filenames, as data. They used to be interpolated into `notice`, which the
+    # model reads as the server speaking — so a quarantined document's own heading reached the
+    # prompt through the sentence announcing that it had been blocked.
+    quarantined_sources: list[str] = Field(default_factory=list)
 
 
 class PlanStep(BaseModel):

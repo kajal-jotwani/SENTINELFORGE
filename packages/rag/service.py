@@ -24,15 +24,25 @@ from datetime import UTC, datetime
 
 from pydantic import BaseModel, ConfigDict
 
-from packages.core.errors import NotFoundError
+from packages.core.errors import InvalidInputError, NotFoundError
 from packages.core.types import Severity, SourceSpan
 
 from .chunking import Chunk, chunk_units
 from .embeddings import EmbeddingBackend
 from .hashing import chunk_hash, content_hash, document_id
-from .injection import Verdict, scan
+from .injection import Verdict, scan, strip_invisible
 from .parsers import MediaType, media_type_for, parse
 from .store import Store
+
+# Well under SQLite's 32,766 default variable ceiling, and small enough that the limit stays
+# irrelevant if a build lowers it.
+_SQL_BATCH = 500
+
+# A ceiling on chunks per document. Without one a 149 KB upload of distinct tiny blocks
+# produced 20,000 chunks in 7.9 s at 231 MB RSS — and the API cap is 10 MB, which projects to
+# minutes and gigabytes on a 512 MB instance. Refused with an actionable hint rather than
+# absorbed, because "split this file" is something the caller can act on.
+MAX_CHUNKS_PER_DOCUMENT = 5_000
 
 
 class IngestResult(BaseModel):
@@ -96,7 +106,23 @@ class RagService:
                 skipped_unchanged=True,
             )
 
-        chunks = chunk_units(parse(filename, data, media_type))
+        # Stripped on the way in, not just on the way to the scanner. `scan` cleaned into a
+        # local and threw it away, so the invisible characters it had just identified were
+        # stored, embedded and delivered verbatim: a zero-width or tag-block payload reached
+        # the model in full while the user saw innocent prose. Doing it here means the chunk
+        # id, the vector, the lexical index and the delivered text all describe one string.
+        #
+        # `strip_invisible`, not `sanitise`: the NFKC half of that is for matching and would
+        # rewrite real content on its way into storage. It only removes, never adds, so the
+        # chunk budget applied above still holds afterwards.
+        #
+        # A document already indexed keeps whatever it was stored with, because the content
+        # hash short-circuits an unchanged re-ingest. The deployment rebuilds from
+        # sample_data at every cold start (§3.1), so there is no long-lived index to migrate.
+        chunks = [
+            chunk.model_copy(update={"text": strip_invisible(chunk.text)})
+            for chunk in chunk_units(parse(filename, data, media_type))
+        ]
 
         # Two chunks in one document can hash the same (a repeated licence header). Collapse
         # them here so the reported counts describe distinct content rather than positions.
@@ -105,6 +131,13 @@ class RagService:
         distinct: dict[str, Chunk] = {}
         for chunk in chunks:
             distinct.setdefault(chunk_hash(chunk.text), chunk)
+
+        if len(distinct) > MAX_CHUNKS_PER_DOCUMENT:
+            raise InvalidInputError(
+                f"{filename}: {len(distinct)} chunks exceeds the per-document limit of "
+                f"{MAX_CHUNKS_PER_DOCUMENT}",
+                hint="split the file and ingest the parts separately",
+            )
 
         # Scanned at ingestion, not at retrieval: the verdict is a property of the text, so
         # paying for it once beats paying for it on every query that returns it.
@@ -151,8 +184,7 @@ class RagService:
             for ordinal, (chunk_id, chunk) in enumerate(distinct.items()):
                 span = chunk.span
                 # INSERT OR IGNORE, never REPLACE: with foreign keys on, REPLACE would
-                # delete the existing chunk row and cascade away its vector. Only content
-                # properties are here, so ignoring an existing row loses nothing.
+                # delete the existing chunk row and cascade away its vector.
                 conn.execute(
                     "INSERT OR IGNORE INTO chunks (chunk_id, text, token_count, "
                     "injection_score, injection_severity, injection_rules) "
@@ -164,6 +196,27 @@ class RagService:
                         verdicts[chunk_id].score,
                         verdicts[chunk_id].severity.value,
                         json.dumps([rule.value for rule in verdicts[chunk_id].rules]),
+                    ),
+                )
+                # …but the verdict is not a content property, whatever the schema comment
+                # says: it is floored at the *enclosing document's* score, precisely so an
+                # attack split across chunk boundaries cannot slip through. IGNORE dropped
+                # the new verdict along with the duplicate text, so uploading each half
+                # separately first, then the whole, left both halves at `medium` while the
+                # document was recorded `high` — the ingest response, the manifest and the UI
+                # badge all reported a quarantine that `retrieve_context` was not performing.
+                #
+                # Raised, never lowered, which is what `_worst` means: a chunk that is
+                # hostile in any document it appears in stays hostile in all of them.
+                conn.execute(
+                    "UPDATE chunks SET injection_score = ?, injection_severity = ?, "
+                    "injection_rules = ? WHERE chunk_id = ? AND injection_score < ?",
+                    (
+                        verdicts[chunk_id].score,
+                        verdicts[chunk_id].severity.value,
+                        json.dumps([rule.value for rule in verdicts[chunk_id].rules]),
+                        chunk_id,
+                        verdicts[chunk_id].score,
                     ),
                 )
                 # The citation is written per document, so a re-index refreshes line numbers
@@ -243,14 +296,23 @@ class RagService:
     # --- internals ----------------------------------------------------------------
 
     def _known_chunk_ids(self, candidates: list[str]) -> set[str]:
-        if not candidates:
-            return set()
-        placeholders = ",".join("?" * len(candidates))
-        rows = self._store.connection.execute(
-            f"SELECT chunk_id FROM chunks WHERE chunk_id IN ({placeholders})",  # noqa: S608
-            candidates,
-        ).fetchall()
-        return {str(row["chunk_id"]) for row in rows}
+        """Which of these chunks the index already has.
+
+        Batched because it was one SQL variable per chunk: past SQLITE_MAX_VARIABLE_NUMBER
+        (32,766 here) ingest raised a bare `sqlite3.OperationalError`, which reached the
+        client as a generic INTERNAL with a hint that could not help. Measured, the ceiling
+        was a 245 KB upload — well under the API's own 10 MB cap.
+        """
+        known: set[str] = set()
+        for start in range(0, len(candidates), _SQL_BATCH):
+            batch = candidates[start : start + _SQL_BATCH]
+            placeholders = ",".join("?" * len(batch))
+            rows = self._store.connection.execute(
+                f"SELECT chunk_id FROM chunks WHERE chunk_id IN ({placeholders})",  # noqa: S608
+                batch,
+            ).fetchall()
+            known.update(str(row["chunk_id"]) for row in rows)
+        return known
 
     @staticmethod
     def _sweep_orphans(conn: sqlite3.Connection) -> int:

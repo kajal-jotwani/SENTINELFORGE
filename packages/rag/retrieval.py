@@ -247,19 +247,34 @@ def _guarantee_top_hits(
     query where BM25 ranks one chunk 100x above the rest still loses to two topically
     similar chunks that both retrievers merely agree are plausible.
 
-    Reserving one slot per retriever bounds that. Ordering is otherwise untouched, and at
-    most two results are displaced.
+    Reserving one slot per retriever bounds that.
+
+    Two properties, both of which earlier versions of this broke:
+
+    - **Every retriever's own top choice is in the returned window.** Prepending each one in
+      turn pushed the previous one out; truncating the fused list to make room dropped a
+      top-1 that was *already* in the window and therefore never promoted. Reserving the
+      slots up front is what makes it hold for both retrievers at once.
+    - **The window is ordered by `score`.** `results` is presented that way, so a client that
+      re-sorts must get the same answer the server showed. Prepending returned a chunk RRF
+      ranked ninth at rank 1, above one both retrievers agreed on.
     """
     ordered = list(fused)
     scores = dict(fused)
-    present = {chunk_id for chunk_id, _ in ordered[:k]}
 
-    for ranking in rankings:
-        if not ranking or ranking[0] in present:
-            continue
-        promoted = ranking[0]
-        ordered = [(promoted, scores.get(promoted, 0.0))] + [
-            entry for entry in ordered if entry[0] != promoted
-        ]
-        present = {chunk_id for chunk_id, _ in ordered[:k]}
-    return ordered
+    # Each retriever's top choice, deduplicated, whether or not it is already in the window.
+    # Anything already there costs no slot, because it is filtered out of the filler below.
+    guaranteed = list(dict.fromkeys(ranking[0] for ranking in rankings if ranking))
+    if not guaranteed:
+        return ordered
+
+    filler = [chunk_id for chunk_id, _ in ordered if chunk_id not in guaranteed]
+    window = [*filler[: max(k - len(guaranteed), 0)], *guaranteed]
+    window.sort(key=lambda chunk_id: -scores.get(chunk_id, 0.0))
+    window = window[:k]
+
+    chosen = set(window)
+    return [
+        *[(chunk_id, scores.get(chunk_id, 0.0)) for chunk_id in window],
+        *[entry for entry in ordered if entry[0] not in chosen],
+    ]

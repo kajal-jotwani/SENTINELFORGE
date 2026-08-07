@@ -38,6 +38,10 @@ class EventKind(StrEnum):
     APPROVAL_REFUSED = "approval_refused"
     PATCH_PROPOSED = "patch_proposed"
     PATCH_APPLIED = "patch_applied"
+    # An apply that got past consent and then failed. Without it the trail's last entry was
+    # `patch_proposed`, which reads identically to a patch nobody ever tried to apply — while
+    # the token was spent and, before the write became atomic, the repository had changed.
+    PATCH_REJECTED = "patch_rejected"
     SECRET_DETECTED = "secret_detected"  # noqa: S105 — an event name, not a credential
 
 
@@ -51,6 +55,31 @@ class AuditEvent(BaseModel):
     kind: EventKind
     severity: Severity
     payload: dict[str, Any]
+
+
+def _redact_values(payload: Any) -> Any:
+    """Redact each string in the payload, rather than the JSON text of the whole thing.
+
+    Redacting the serialised blob meant the patterns ran across JSON syntax. The credential
+    pattern ends with an optional quote, so a match starting inside a string value swallowed
+    its closing quote and the replacement was no longer parseable — `json.loads` raised
+    *inside* `record()`, and the event for an action that had already happened was never
+    written. Every attacker-supplied field was therefore a suppression primitive: a filename
+    of `token=abcdefghijklmnop.py` produced a real write to the repository, an `apply_patch
+    failed` reply to the client, and no audit entry at all.
+
+    Walking the structure keeps the redaction where it belongs — on the values — and cannot
+    produce a payload that fails to serialise.
+    """
+    if isinstance(payload, str):
+        return redact(payload)
+    if isinstance(payload, dict):
+        return {str(key): _redact_values(value) for key, value in payload.items()}
+    if isinstance(payload, list | tuple):
+        return [_redact_values(item) for item in payload]
+    if isinstance(payload, bool | int | float) or payload is None:
+        return payload
+    return redact(str(payload))
 
 
 class AuditLog:
@@ -74,7 +103,7 @@ class AuditLog:
             severity=severity,
             # Redacted before storage, not before display: the database and the log are both
             # places a secret would outlive the run that produced it.
-            payload=json.loads(redact(json.dumps(payload, default=str))),
+            payload=_redact_values(payload),
         )
 
         self._conn.execute(

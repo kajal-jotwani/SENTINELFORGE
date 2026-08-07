@@ -205,3 +205,120 @@ async def test_output_captured_from_the_sandbox_can_be_redacted(
 
     assert leaked in result.stdout
     assert leaked not in redact(result.stdout)
+
+
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "GROQ_API_KEY={value}",
+        "MY_API_KEY={value}",
+        "DB_PASSWORD={value}",
+        "SECRET_TOKEN={value}",
+        'ANTHROPIC_API_KEY = "{value}"',
+        "aws_secret_access_key={value}",
+    ],
+)
+def test_the_prefixed_spelling_of_a_credential_name_is_still_a_credential(
+    assignment: str,
+) -> None:
+    """The pattern required a word boundary before the keyword, and an underscore is a word
+    character — so `api_key=` was caught and `GROQ_API_KEY=`, the spelling every real key
+    actually arrives in, was not.
+
+    This is the backstop for the hardcoded-credential disqualifier, and it was missing the
+    one shape that matters.
+    """
+    value = "w" * 40
+    text = assignment.format(value=value)
+    assert scan(text), f"{assignment} was not recognised as a credential"
+    assert value not in redact(text)
+
+
+def test_a_name_that_merely_mentions_a_limit_is_not_a_credential() -> None:
+    """The looser prefix must not turn every constant into a finding."""
+    for benign in ("PASSWORD_MIN_LENGTH = 16", "TOKEN_BUCKET_SIZE = 32", "api_key_field = 'name'"):
+        assert not scan(benign), f"{benign!r} was flagged"
+
+
+def test_scanning_a_long_line_stays_cheap() -> None:
+    """The prefix that made `GROQ_API_KEY=` match was unanchored, which made the scan
+    quadratic: 16,000 characters took 8.8 seconds against 0.2 milliseconds.
+
+    `redact` runs on sandbox output, so that was remote CPU exhaustion through an
+    unauthenticated route — and it ran *after* the sandbox's own wall clock had been spent,
+    which is the control that would otherwise have bounded it.
+    """
+    import time
+
+    for length in (4_000, 16_000):
+        line = "a" * length + " = x"
+        started = time.perf_counter()
+        redact(line)
+        elapsed = time.perf_counter() - started
+        assert elapsed < 0.5, f"{length} characters took {elapsed:.3f}s"
+
+
+def test_a_line_too_long_to_be_an_assignment_is_not_scanned() -> None:
+    """A minified bundle is not prose. Bounding the work by something other than the
+    attacker's line length is what keeps every pattern here linear."""
+    from packages.sandbox.secrets import MAX_SCANNED_LINE
+
+    assert scan("x" * (MAX_SCANNED_LINE + 1) + "=" + "w" * 40) == []
+    assert scan("api_key=" + "w" * 40) != [], "an ordinary line is still scanned"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "MAX_TOKENS = 40960000000000000",
+        'tokenizer_config = "sentence-transformers/all-MiniLM-L6"',
+        'password_hash_algorithm = "argon2id-and-a-pepper"',
+        "cancellationToken = build_cancellation_token()",
+        'secretariat = "united-nations-office-in-geneva"',
+        "PASSWORD_MIN_LENGTH = 16",
+        "token=secrets.token_urlsafe(32),",
+        "const token = getTokenAtPosition(sourceFile, position);",
+    ],
+)
+def test_ordinary_code_is_not_redacted_as_a_credential(line: str) -> None:
+    """A scanner that eats real output is a usability bug people see in a demo. The unanchored
+    prefix redacted four lines out of five in a `cat` of an ordinary source file — and because
+    the replacement covers the whole match, it took the identifier with it, so the reader
+    could not even tell what had been removed."""
+    assert scan(line) == [], f"false positive on {line!r}"
+    assert redact(line) == line
+
+
+def test_a_long_line_still_has_its_secrets_removed() -> None:
+    """Capping the *line* was the cheap fix for the quadratic scan and the wrong one: a key
+    on a long line then rode through `redact` unaltered into the UI, and `scan` returned
+    nothing so a diff hardcoding one proposed with no risk note. Strictly less coverage than
+    before the DoS was fixed, on the control the fix existed to protect.
+
+    Only the one superlinear pattern is skipped, and only on a long line.
+    """
+    from packages.sandbox.secrets import MAX_SCANNED_LINE
+
+    key = "sk-ant-" + "A" * 40
+    line = "x" * (MAX_SCANNED_LINE + 500) + " " + key
+
+    assert scan(line), "a key on a long line was not found"
+    assert key not in redact(line)
+
+
+def test_a_value_on_the_next_line_is_still_a_credential() -> None:
+    """`\\s*` has to be able to cross a newline: a YAML or TOML config puts the name on one
+    line and the value on the next, and matching line by line stopped finding those."""
+    value = "w" * 40
+    for text in (f"api_key:\n  {value}", f'secret =\n"{value}"'):
+        assert scan(text), f"missed {text.splitlines()[0]!r}"
+        assert value not in redact(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "no newline", "trailing\n", "crlf\r\nlines\r\n", "\n\n\n", "\u2028 sep"],
+)
+def test_redaction_is_exact_when_there_is_nothing_to_redact(text: str) -> None:
+    """It rebuilds the string, so it has to rebuild it byte for byte."""
+    assert redact(text) == text

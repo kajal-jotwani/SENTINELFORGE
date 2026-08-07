@@ -145,6 +145,7 @@ def build(settings: Settings) -> APIRouter:
                 "citations": found.get("results", []),
                 "quarantined_count": found.get("quarantined_count", 0),
                 "notice": found.get("notice"),
+                "quarantined_sources": found.get("quarantined_sources", []),
             }
         )
 

@@ -27,7 +27,7 @@ from pathlib import Path
 
 import numpy as np
 
-from packages.core.types import Locator, SourceSpan
+from packages.core.types import Locator, SourceSpan, truncated_section
 
 from .embeddings import Vector, Vectors
 
@@ -324,7 +324,7 @@ def span_from_row(row: sqlite3.Row) -> SourceSpan:
     if kind == "page":
         locator = Locator(kind="page", page=int(row["page"]))
     elif kind == "section":
-        locator = Locator(kind="section", section=str(row["section"]))
+        locator = Locator(kind="section", section=truncated_section(str(row["section"])))
     else:
         locator = Locator(
             kind="lines",

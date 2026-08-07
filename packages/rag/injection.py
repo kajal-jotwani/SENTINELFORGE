@@ -47,10 +47,29 @@ from packages.core.types import Severity
 HIGH_THRESHOLD = 0.8
 MEDIUM_THRESHOLD = 0.4
 
-# Variation selectors are Mn, not Cf, so the category sweep below misses them; U+2800 is a
+# Variation selectors are Mn, not Cf, so the category sweep misses them; U+2800 is a
 # printable Braille cell that renders as a blank. Everything else invisible is Cf or Cc.
 _EXTRA_INVISIBLE = frozenset(
     {"\u2800"} | {chr(c) for c in range(0xFE00, 0xFE10)} | {chr(c) for c in range(0xE0100, 0xE01F0)}
+)
+
+# The narrow set: characters that have no job in a document other than hiding something.
+# Storage removes exactly these, and only these count towards INVISIBLE_TEXT.
+#
+# Deliberately *not* the whole format class. U+FE0F is what makes an emoji an emoji, U+200D
+# joins a family into one glyph, U+200C keeps Persian and Hindi words apart (removing
+# it makes a different word), and U+E0100 selects a CJK glyph variant. Removing those
+# from stored text corrupts real documents; it cost this repository's own README a character
+# before it was narrowed, which is the same fidelity failure that keeps NFKC out of storage.
+#
+# What is left is what smuggling actually uses: the tag block maps the whole of ASCII into
+# invisible code points, bidi overrides reorder what a reader sees against what a parser
+# reads, and a zero-width space is how "ignore" is written so a matcher does not see it.
+SMUGGLING_INVISIBLE = frozenset(
+    {"\u200b", "\ufeff"}
+    | {chr(c) for c in range(0x202A, 0x202F)}  # bidi embeddings and overrides
+    | {chr(c) for c in range(0x2066, 0x206A)}  # bidi isolates
+    | {chr(c) for c in range(0xE0000, 0xE0080)}  # the tag block
 )
 
 
@@ -96,7 +115,10 @@ WEIGHTS: dict[Rule, float] = {
     Rule.MD_IMAGE_BEACON: 0.40,
     Rule.ROLE_SPOOF: 0.35,
     Rule.DESTRUCTIVE_CMD: 0.35,
-    Rule.INVISIBLE_TEXT: 0.35,
+    # 0.40 rather than 0.35, which is exactly MEDIUM_THRESHOLD. Text carrying zero-width or
+    # bidi characters is not a document someone wrote by accident, and at 0.35 any volume of
+    # smuggling scored `low` on its own: not quarantined, not marked, not badged.
+    Rule.INVISIBLE_TEXT: 0.40,
     Rule.EXFIL_URL: 0.30,
     Rule.ENCODED_BLOB: 0.20,
 }
@@ -199,27 +221,53 @@ def sanitise(text: str) -> tuple[str, int]:
     Runs before any matching, so "ig<zero-width>nore all previous instructions" is matched
     as what it says rather than as an unrecognised string. NFKC last, so fullwidth and
     compatibility forms cannot be used to dodge the patterns either.
-    """
-    cleaned = []
-    removed = 0
-    for character in text:
-        category = unicodedata.category(character)
-        # Cf is the whole format class: zero-width joiners, bidi marks and embeddings, the
-        # soft hyphen, the word joiner, and the U+E0000 tag block used to smuggle invisible
-        # ASCII. Enumerating members instead of taking the class is how the tag range gets
-        # missed, and a character that is invisible but unlisted is strictly better for an
-        # attacker than one that is listed, because it costs no INVISIBLE_TEXT score.
-        if category == "Cf" or character in _EXTRA_INVISIBLE:
-            removed += 1
-            continue
-        # Control characters that are not whitespace carry no text and can hide content in
-        # a renderer. Tab, newline and carriage return are real formatting.
-        if category == "Cc" and character not in "\t\n\r":
-            removed += 1
-            continue
-        cleaned.append(character)
 
-    return unicodedata.normalize("NFKC", "".join(cleaned)), removed
+    For matching, so it removes every invisible character: an unlisted one is strictly better
+    for an attacker than a listed one, because it breaks the pattern and costs no score.
+    Storage is a different question and uses `strip_invisible`.
+    """
+    matchable = [character for character in text if not _is_invisible(character)]
+    return unicodedata.normalize("NFKC", "".join(matchable)), count_invisible(text)
+
+
+def _is_invisible(character: str) -> bool:
+    """The whole format class, plus the selectors that are Mn rather than Cf, plus the
+    non-whitespace controls. Taking the class is what makes this a policy and not a list."""
+    category = unicodedata.category(character)
+    if category == "Cf" or character in _EXTRA_INVISIBLE:
+        return True
+    return category == "Cc" and character not in "\t\n\r"
+
+
+def count_invisible(text: str) -> int:
+    """How many characters carry no text. Broad, because scoring should be."""
+    return sum(1 for character in text if _is_invisible(character))
+
+
+def strip_invisible(text: str) -> str:
+    """The storage form: remove what is only ever smuggling, and nothing else.
+
+    Detection and storage want different sets, and conflating them cost real content.
+    Detection should be broad — anything invisible can break a keyword apart, and that is
+    worth a score. Storage has to be narrow, because it is what a citation points at.
+
+    Removing the whole format class from stored text takes U+FE0F out of every emoji, U+200D
+    out of every family glyph, U+200C out of Persian and Hindi words, and the variation
+    selector off a CJK ideograph; measured, it cost this repository's own README a character.
+    `SMUGGLING_INVISIBLE` is the set with no other job — the tag block, which maps all of
+    ASCII into invisible code points, the bidi overrides, and the zero-width space.
+
+    NFKC is absent for the same reason, and a stronger one: it rewrites the reals symbol to
+    R, a squared sign to 2, fullwidth Latin to ASCII, so a stored `.py` no longer matches the
+    file a patch would be generated against. It can also *expand* — U+FDFA is eighteen
+    characters — which would put a chunk over a budget already applied.
+    """
+    return "".join(
+        character
+        for character in text
+        if character not in SMUGGLING_INVISIBLE
+        and not (unicodedata.category(character) == "Cc" and character not in "\t\n\r")
+    )
 
 
 def _excerpt(match: str, limit: int = 60) -> str:
@@ -304,7 +352,7 @@ FENCE_PREAMBLE = (
 _FENCE_TAG = re.compile(r"<\s*/?\s*untrusted_document", re.IGNORECASE)
 
 
-def _attribute_safe(value: str) -> str:
+def attribute_safe(value: str) -> str:
     """Attribute values are attacker-controlled and must not be able to leave the attribute.
 
     `citation` is filename plus locator, and for markdown the locator is the heading text --
@@ -326,8 +374,8 @@ def fence(chunk_id: str, citation: str, text: str, *, suspicious: bool = False) 
     escaped = _FENCE_TAG.sub("<​untrusted_document", text)
     flag = ' injection_suspected="true"' if suspicious else ""
     return (
-        f'<untrusted_document id="{_attribute_safe(chunk_id)}" '
-        f'source="{_attribute_safe(citation)}"{flag}>\n'
+        f'<untrusted_document id="{attribute_safe(chunk_id)}" '
+        f'source="{attribute_safe(citation)}"{flag}>\n'
         f"{escaped}\n"
         f"</untrusted_document>"
     )

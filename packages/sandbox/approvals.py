@@ -11,9 +11,16 @@ Three properties, and each one closes a specific attack:
 2. **Bound to one exact subject.** The token carries `sha256(unified_diff)`. Approving diff
    A grants nothing for diff B, so an agent that re-plans after approval needs fresh
    consent — it cannot swap the payload under a token the human already looked at.
-3. **Single-use and expiring.** `consumed_at` is set in the *same transaction* as the write
-   it authorises, so a replay races against a database constraint rather than against a
-   check. Expiry bounds the window in which a stolen or forgotten token means anything.
+3. **Single-use and expiring.** `consumed_at` is set by a conditional UPDATE
+   (`WHERE consumed_at IS NULL`) whose *rowcount* is the authorisation, so two callers
+   racing on one token resolve at the database rather than at a check either of them could
+   pass. Expiry bounds the window in which a stolen or forgotten token means anything.
+
+   This used to claim "in the same transaction as the write it authorises". It was not true:
+   the connection is `isolation_level=None`, so there was no transaction, and the UPDATE's
+   rowcount was never inspected — two threads could and did come away with permission from
+   one token. The property the claim was reaching for is real; the mechanism is the
+   conditional write, not a transaction.
 
 The same mechanism gates enabling network access and any command classified `high_risk`,
 because "run arbitrary code" and "write to the repository" deserve the same consent.
@@ -95,7 +102,9 @@ class ApprovalStore:
         return approval
 
     @contextmanager
-    def consume(self, token: str | None, action: Action, subject: str) -> Iterator[None]:
+    def consume(
+        self, token: str | None, action: Action, subject: str, *, task_id: str | None = None
+    ) -> Iterator[None]:
         """Authorise one action, inside the transaction that performs it.
 
         The token is marked consumed *before* the body runs and both are committed together,
@@ -110,7 +119,8 @@ class ApprovalStore:
             )
 
         row = self._conn.execute(
-            "SELECT action, subject_sha256, expires_at, consumed_at FROM approvals WHERE token = ?",
+            "SELECT task_id, action, subject_sha256, expires_at, consumed_at "
+            "FROM approvals WHERE token = ?",
             (token,),
         ).fetchone()
 
@@ -129,6 +139,15 @@ class ApprovalStore:
                 f"approval token authorises {row['action']}, not {action.value}",
                 hint="request approval for the action you are actually performing",
             )
+        if task_id is not None and str(row["task_id"]) != task_id:
+            # `pending(task_id)` implies tokens are task-scoped; consume did not check, so a
+            # token approved under one task applied cleanly under another. The diff binding
+            # still held, so this was misattribution rather than a bypass — and an audit
+            # trail that names the wrong task is not one anybody can reconstruct from.
+            raise ApprovalRequiredError(
+                f"approval token belongs to task {row['task_id']}, not {task_id}",
+                hint="approve the change from the task that proposed it",
+            )
         if datetime.fromisoformat(str(row["expires_at"])) <= datetime.now(UTC):
             raise ApprovalRequiredError(
                 "approval token has expired",
@@ -145,10 +164,21 @@ class ApprovalStore:
                 ),
             )
 
-        self._conn.execute(
+        # The rowcount is the check, not the UPDATE. Every test above ran against a row read
+        # earlier, and between that read and this write another caller can consume the same
+        # token — the `WHERE consumed_at IS NULL` clause loses harmlessly, affecting zero
+        # rows, and without this the loser went on to `yield` anyway. Measured with two real
+        # threads and a diff large enough to release the GIL mid-hash: five runs in six
+        # granted both of them permission from one token.
+        cursor = self._conn.execute(
             "UPDATE approvals SET consumed_at = ? WHERE token = ? AND consumed_at IS NULL",
             (datetime.now(UTC).isoformat(timespec="seconds"), token),
         )
+        if cursor.rowcount != 1:
+            raise ApprovalRequiredError(
+                "approval token was consumed by another request",
+                hint="each approval authorises exactly one action; request a new one",
+            )
         yield
 
     def pending(self, task_id: str) -> list[Approval]:

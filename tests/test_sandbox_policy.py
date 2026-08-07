@@ -493,3 +493,25 @@ def test_where_the_node_check_gives_up_it_gives_up_towards_refusing() -> None:
     assert runs_tests(["node", "--test-reporter=spec", "--test", "x.js"]) is True, (
         "the joined spelling keeps the value out of the way, so this one is decidable"
     )
+
+
+def test_every_spelling_of_an_env_file_stays_out_of_the_workspace(repo: Path) -> None:
+    """`.env` was excluded by exact name, so `.env.local` and `.env.production` — the two
+    spellings a real deployment uses — were copied in where a sandboxed command could read
+    them."""
+    for name in (".env", ".env.local", ".env.production"):
+        (repo / name).write_text("GROQ_API_KEY=" + "s" * 40 + "\n")
+
+    with Workspace(repo) as workspace:
+        copied = [path.name for path in workspace.path.rglob("*") if path.name.startswith(".env")]
+        assert copied == [], f"{copied} reached the workspace"
+
+
+def test_a_pipe_in_the_repository_does_not_wedge_every_run(repo: Path) -> None:
+    """`shutil.copytree`'s default opens the source, so a FIFO blocks until someone writes to
+    it and every subsequent run fails with no obvious cause. It is not source code; skip it."""
+    os.mkfifo(repo / "pipe")
+
+    with Workspace(repo) as workspace:
+        assert not (workspace.path / "pipe").exists()
+        assert (workspace.path / "README.md").read_text() == "# Demo\n"
