@@ -239,6 +239,21 @@ def test_only_the_last_fifty_runs_are_kept() -> None:
     assert client.get(f"/api/tasks/{ids[-1]}").status_code == 200
 
 
+def test_a_finished_run_releases_the_reference_that_kept_it_alive() -> None:
+    """The set exists so `create_task`'s weak reference cannot collect a run mid-flight, and
+    nothing removed the entry afterwards. `Registry` above is bounded precisely so nothing
+    here is unbounded; without the done-callback this set grew one Task per POST — and each
+    Task holds its coroutine frame, so the run's report was retained past eviction too.
+    """
+    fake = FakeMcp()
+    client = build_client(fake, rate_limit_expensive_per_minute=300)
+    for _ in range(20):
+        _run_task(client, fake)
+
+    still_held = client.app.state.running  # type: ignore[attr-defined]
+    assert still_held == set(), f"{len(still_held)} finished run(s) never released"
+
+
 def test_the_sandbox_route_cannot_turn_the_network_on() -> None:
     """`allow_network` exists on the tool for one internal case. A client that could set it
     would be able to switch off the isolation this component is scored on."""

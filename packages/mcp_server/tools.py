@@ -501,8 +501,9 @@ class RunOutput(Output):
         "Run a command in a hardened, disposable copy of the repository, optionally with a "
         "proposed patch applied. The real repository is never opened for writing, so this "
         "needs no approval. status is one of not_run, ran_failed, ran_passed, timeout, "
-        "killed — only ran_passed means the tests passed. Network is off and a command that "
-        "can execute arbitrary code requires an approval token."
+        "killed; tests_passed additionally requires that the command was a test runner, so "
+        "a successful `ls` is ran_passed and not a passing suite. Network is off and a "
+        "command that can execute arbitrary code requires an approval token."
     ),
     timeout_s=60.0,
     input_model=RunInput,
@@ -690,6 +691,11 @@ async def system_status(_payload: StatusInput) -> StatusOutput:
 
 # --- 8. run_task -----------------------------------------------------------------------------
 
+# How long to let the progress pump finish sending after the loop has produced its report.
+# Long enough that the last step still reaches a healthy client, short enough that a dead one
+# cannot hold the result hostage.
+PUMP_DRAIN_S = 5.0
+
 
 class RunTaskInput(StrictModel):
     task_id: str = Field(min_length=1, max_length=64)
@@ -742,17 +748,33 @@ async def run_task(payload: RunTaskInput) -> RunTaskOutput:
             if reporter is not None:
                 await reporter.send(record.ordinal + 1, f"{record.step.value}|{record.summary}")
 
+    # Built before the pump starts, not inside the `AgentLoop(...)` call. Built after, a
+    # ProviderUnavailableError propagates with `pumping` already scheduled and no `finally`
+    # reached, so the task parks on `queue.get()` for the life of the process holding the
+    # Reporter and the session behind it. Five misconfigured calls, five leaked tasks.
+    provider = build_provider(get_context().settings)
+
     pumping = asyncio.create_task(pump())
-    loop = AgentLoop(
-        build_provider(get_context().settings),
-        call,
-        persist=lambda _task, record: queue.put_nowait(record),
-    )
+    loop = AgentLoop(provider, call, persist=lambda _task, record: queue.put_nowait(record))
     try:
         report = await loop.run(payload.task_id, payload.prompt, payload.target_files)
     finally:
         queue.put_nowait(None)
-        await pumping
+        try:
+            await asyncio.wait_for(pumping, PUMP_DRAIN_S)
+        except asyncio.CancelledError:
+            # Re-raised, never swallowed. `invoke`'s deadline can land while this is
+            # draining, and a cancelled drain that returns normally turns a timeout into a
+            # successful result — the tool reporting work it did not finish.
+            pumping.cancel()
+            raise
+        except Exception:
+            # Bounded and swallowed, because the pump only *reports* on the work and must
+            # not decide its outcome. A client that disconnected mid-run makes `send` raise,
+            # and a bare `await` here threw away a completed 180-second report, or replaced
+            # the real exception with a transport one. A `send` parked on a blocked write
+            # hung past `invoke`'s own timeout, so no envelope was produced at all.
+            pumping.cancel()
     return RunTaskOutput(report=report)
 
 

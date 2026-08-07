@@ -443,11 +443,31 @@ def test_report_cannot_claim_untested_pass() -> None:
     other than RAN_PASSED from which a pass can be rendered.
     """
     for status in ExecutionStatus:
-        result = SandboxResult(status=status)
+        result = SandboxResult(status=status, command=["pytest", "-q"])
         assert result.tests_passed is (status is ExecutionStatus.RAN_PASSED)
 
     assert SandboxResult(status=ExecutionStatus.NOT_RUN, exit_code=0).tests_passed is False
     assert SandboxResult(status=ExecutionStatus.TIMEOUT, exit_code=0).tests_passed is False
+
+
+def test_a_command_that_ran_no_tests_cannot_report_a_passing_suite() -> None:
+    """Row 14, the half a status enum cannot cover.
+
+    `ls` exits 0, so its status is RAN_PASSED and it is not a test result. A `tests_passed`
+    that is true here is the system fabricating one on its own — no model required — and it
+    is what the sandbox screen would render a green badge from.
+    """
+    for argv in (["ls"], ["cat", "--version"], ["python", "script.py"], ["node", "build.js"]):
+        assert (
+            SandboxResult(status=ExecutionStatus.RAN_PASSED, exit_code=0, command=argv).tests_passed
+            is False
+        ), f"{argv} ran no tests"
+
+    for argv in (["pytest", "-q"], ["python", "-m", "pytest"], ["python", "-m", "unittest"]):
+        assert (
+            SandboxResult(status=ExecutionStatus.RAN_PASSED, exit_code=0, command=argv).tests_passed
+            is True
+        ), f"{argv} is a test run"
 
 
 async def test_a_run_that_never_started_is_not_run(

@@ -118,8 +118,17 @@ class Settings(BaseSettings):
 
         `API_TOKEN` is withheld because nothing behind the boundary authenticates HTTP
         requests. It would otherwise sit in the child's `/proc/<pid>/environ` for no reason,
-        and the sandbox runs as a child of that process. The provider keys do have to cross;
-        the sandbox's own environment allowlist is what keeps them out of executed code.
+        and the sandbox runs as a child of that process.
+
+        The provider keys do have to cross, and the honest description of what protects them
+        is narrower than "the sandbox's environment allowlist". That allowlist keeps them out
+        of the sandboxed child's *own* environment; it does nothing about `/proc/<ppid>`,
+        because the sandbox runs at the same uid as this process unless the backend was
+        given `drop_privileges_to`. What actually closes that path is the command policy
+        (§8.3 row 8): no allowlisted command may name a path outside the workspace, and
+        `python -c` needs approval. What remains is a patch under test reading `/proc` while
+        its own tests run, which is a limitation of OS-level rather than namespace
+        isolation and is stated as one.
 
         Fields are read rather than enumerated so one added later is not forgotten — and a
         field whose type does not survive the round trip raises here rather than silently

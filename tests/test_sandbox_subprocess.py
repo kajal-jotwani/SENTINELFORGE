@@ -102,7 +102,9 @@ async def test_a_clean_run_is_ran_passed(backend: SubprocessBackend, workspace: 
     assert result.status is ExecutionStatus.RAN_PASSED
     assert result.exit_code == 0
     assert "hello from the sandbox" in result.stdout
-    assert result.tests_passed is True
+    # RAN_PASSED and not a test result: `ok.py` prints and exits 0. The two are separate
+    # claims, and only the second one licenses the words "tests passed".
+    assert result.tests_passed is False
 
 
 async def test_a_nonzero_exit_is_ran_failed_not_a_pass(
@@ -117,8 +119,18 @@ async def test_a_nonzero_exit_is_ran_failed_not_a_pass(
 async def test_only_ran_passed_can_claim_a_pass() -> None:
     """The disqualifier the brief names. A type is stronger than a prompt instruction."""
     for status in ExecutionStatus:
-        result = SandboxResult(status=status)
+        result = SandboxResult(status=status, command=["pytest", "-q"])
         assert result.tests_passed is (status is ExecutionStatus.RAN_PASSED)
+
+
+async def test_a_passing_suite_needs_a_suite(
+    backend: SubprocessBackend, workspace: Workspace
+) -> None:
+    """`ls` exits 0. Reporting that as a passing test suite is a fabricated result the
+    system produced by itself, which is the one the enum cannot catch."""
+    result = await backend.run(["ls"], workspace.path)
+    assert result.status is ExecutionStatus.RAN_PASSED
+    assert result.tests_passed is False
 
 
 # --- resource limits, against real bombs ----------------------------------------------------
@@ -385,12 +397,17 @@ async def test_the_original_repository_is_never_modified(
     assert before == after
 
 
-def _settled_live_processes(baseline: int, tolerance: int, timeout_s: float = 15.0) -> int:
+def _settled_live_processes(baseline: int, tolerance: int, timeout_s: float = 60.0) -> int:
     """Poll until the host process count settles back near the baseline.
 
     A single sample after a fixed sleep measures whatever else the suite happens to be
     running at that instant. Polling measures the property we actually care about: that the
     count *returns*. An uncontained fork bomb leaves ten thousand and never comes back.
+
+    The deadline is generous on purpose. It is not the control being measured — `killpg` is
+    — and a tighter one turns "the host was busy reaping" into a red build. Observed failing
+    at 15 s at the tail of the full suite and passing on its own; the distinction that test
+    was drawing was between a loaded machine and an empty one.
     """
     deadline = time.monotonic() + timeout_s
     count = _live_processes()

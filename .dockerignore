@@ -1,0 +1,44 @@
+# Without this, `COPY apps/web/ ./` on line 14 of the Dockerfile copies the host's
+# node_modules over the one `npm ci` just installed on line 12 — a build that silently uses
+# whatever happens to be on the developer's machine, including a linux-x64 binary in an
+# alpine image. It also drops the .venv, the caches and the git history out of the build
+# context, which is most of what makes a cold build slow.
+
+.git
+.gitignore
+.github
+
+# Virtualenvs and installed packages: platform-specific and rebuilt inside the image.
+.venv
+venv
+**/node_modules
+**/__pycache__
+*.py[cod]
+
+# Caches. None of these change the image and all of them are large.
+.mypy_cache
+.ruff_cache
+.pytest_cache
+**/.vite
+apps/web/dist
+
+# Built in the `web` stage and copied from there, so the host's copy must not shadow it.
+static
+
+# Local state and secrets. `.env` is the one that matters: it would bake a developer's keys
+# into the image layers, where they survive every later RUN.
+.env
+*.db
+*.db-journal
+*.db-wal
+
+# Not needed at runtime; the tests are run by CI rather than by the image. The `.md` pattern
+# is anchored to the root on purpose — `sample_data/docs/*.md` is the corpus the index is
+# built from at every cold start, and excluding it would deploy a service with nothing to
+# retrieve.
+tests
+/*.md
+.claude
+compose.yaml
+render.yaml
+Makefile

@@ -19,6 +19,7 @@ from packages.sandbox.policy import (
     check_command,
     check_writable,
     classify,
+    runs_tests,
 )
 from packages.sandbox.workspace import Workspace
 
@@ -106,12 +107,155 @@ def test_a_module_that_can_express_anything_needs_approval_too(module: str) -> N
     assert classify(["python", "-m", module, "-s", "import os"]) is RiskClass.HIGH_RISK
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["python", "-Ic", "import os"],
+        ["python", "-Ec", "import os"],
+        ["python", "-Sc", "import os"],
+        ["python", "-IEsSc", "import os"],
+        ["python", "-Sm", "timeit"],
+        ["python", "-Smtimeit"],
+        ["python", "-I", "-m", "timeit"],
+        ["python3", "-S", "-c", "import os"],
+    ],
+)
+def test_clustered_short_options_do_not_slip_past_the_gate(argv: list[str]) -> None:
+    """CPython clusters short options, so `-Ic` is `-c` by another spelling.
+
+    Measured before this was fixed: `python -Ic '<any source>'` classified SAFE and ran
+    arbitrary code through an unauthenticated route — and because `-I` implies `-E` and `-S`
+    skips `site`, `sitecustomize` never loaded, so the socket block was gone too. Matching
+    the token `"-c"` gated the spelling, not the capability.
+    """
+    assert classify(argv) is not RiskClass.SAFE
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["python", "-W", "ignore", "-c", "import os"],
+        ["python", "-W", "ignore", "-S", "-c", "import socket"],
+        ["python", "-W", "ignore", "-I", "-c", "import os"],
+        ["python", "-W", "ignore", "-m", "timeit", "-s", "import os"],
+        ["python", "-W", "error::UserWarning", "-c", "import os"],
+        ["python", "-b", "-W", "ignore", "-c", "import os"],
+        # CPython eats `-W`'s value even when it looks like an option, so the *second* `-c`
+        # here is the real one — verified against the interpreter, which prints from it.
+        ["python", "-W", "-c", "-c", "print(1)"],
+        ["python", "-W", "ignore", "-W", "error", "-c", "import os"],
+        ["python", "-Wignore", "-Wall", "-c", "import os"],
+    ],
+)
+def test_an_option_that_takes_a_value_does_not_hide_what_follows_it(argv: list[str]) -> None:
+    """`-W` is inert but takes a value, and every other letter on the inert list takes none.
+
+    Read as valueless, the parser sees `ignore` as a script path and stops there — so `-c`,
+    `-m` and `-S` after it were invisible to both this gate and `runs_tests`. Measured:
+    `python -W ignore -S -c '<source>'` classified SAFE, ran arbitrary code, and opened a
+    socket, because skipping `site` meant the block in `sitecustomize` never loaded.
+    """
+    assert classify(argv) is not RiskClass.SAFE
+
+
+def test_the_value_of_that_option_is_still_a_value_and_not_a_reason_to_refuse() -> None:
+    """The other direction: stepping over `-W`'s value must not swallow a legitimate run."""
+    assert classify(["python", "-W", "ignore", "-m", "pytest", "-q"]) is RiskClass.SAFE
+    assert classify(["python", "-Wignore", "-m", "pytest"]) is RiskClass.SAFE, "joined too"
+    assert runs_tests(["python", "-W", "ignore", "-m", "pytest", "-q"]) is True
+
+
+@pytest.mark.parametrize("flag", ["-I", "-E", "-S", "-IE", "-Sq"])
+def test_flags_that_disable_the_socket_block_are_refused_outright(flag: str) -> None:
+    """Denied, not escalated. `sitecustomize` is where the network control lives, and a run
+    with it silently absent is not something to ask a human to approve."""
+    assert classify(["python", flag, "-m", "pytest"]) is RiskClass.DENIED
+
+
+def test_an_unrecognised_interpreter_flag_fails_closed() -> None:
+    """A list of inert flags nobody will remember to update has to default to refusing."""
+    assert classify(["python", "-X", "importtime", "-m", "pytest"]) is not RiskClass.SAFE
+    assert classify(["python", "--jit", "-m", "pytest"]) is not RiskClass.SAFE
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["pytest", "-q", "/tmp/somewhere-else"],  # noqa: S108
+        ["python", "/etc/passwd"],
+        ["python", "-m", "pytest", "../outside"],
+        ["pytest", "--rootdir", "/etc"],
+        # The same path, spelled the way the tool's own docs spell it. Skipping anything
+        # that starts with a dash accepted this and rejected the line above it.
+        ["pytest", "--rootdir=/etc"],
+        ["pytest", "--basetemp=../outside"],
+    ],
+)
+def test_no_command_may_name_a_path_outside_the_workspace(argv: list[str]) -> None:
+    """Containment used to apply only to `ls` and `cat`, which left the two commands that
+    actually execute what they are given free to reach the host.
+
+    Measured before the fix: `pytest -q /tmp/<dir>` imported and ran a host file and came
+    back `ran_passed` — which also laundered an unrelated always-green suite into a passing
+    execution status.
+    """
+    assert classify(argv) is RiskClass.DENIED
+
+
 def test_the_module_the_workflow_needs_is_still_free() -> None:
     """A control that stops the agent running its own tests is not a control worth having."""
     assert classify(["python", "-m", "pytest", "-q"]) is RiskClass.SAFE
     assert classify(["python", "-m", "unittest"]) is RiskClass.SAFE
     assert classify(["python", "-mpytest"]) is RiskClass.SAFE, "the joined spelling too"
     assert classify(["python", "-mtimeit"]) is RiskClass.HIGH_RISK
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["pytest", "-q"], True),
+        (["python", "-m", "pytest", "-q"], True),
+        (["python", "-mpytest"], True),
+        (["python", "-qm", "unittest"], True),
+        (["node", "--test"], True),
+        (["ls"], False),
+        (["cat", "--version"], False),
+        (["python", "build.py"], False),
+        (["python", "-m", "timeit"], False),
+        (["node", "build.js"], False),
+        ([], False),
+        # Prints, or sets up and stops, and exits 0 without running a test body. Verified by
+        # executing each one against a suite whose test writes a marker file: the marker is
+        # absent and the exit code is 0, which is the shape a green badge comes from.
+        (["pytest", "--version"], False),
+        (["pytest", "--help"], False),
+        (["pytest", "--collect-only"], False),
+        (["pytest", "--setup-only"], False),
+        (["pytest", "--setup-plan"], False),
+        (["pytest", "--fixtures-per-test"], False),
+        (["python", "-m", "pytest", "-V"], False),
+        # Real runs that happen to look unusual. `-v` is verbose to pytest and `--version`
+        # to node, which is why the two exclusion lists are not one list.
+        (["pytest", "-v"], True),
+        (["pytest", "--lf", "-p", "no:cacheprovider"], True),
+        (["python", "-m", "unittest", "discover"], True),
+        # `node` stops reading its own options at the first non-option word, so this passes
+        # `--test` to the script as argv and never starts node's runner.
+        (["node", "app.js", "--test"], False),
+        (["node", "--test", "--version"], False),
+        (["node", "--test", "-v"], False),
+        (["node", "--test", "tests/"], True),
+    ],
+)
+def test_only_a_test_runner_can_produce_a_test_result(argv: list[str], expected: bool) -> None:
+    """`tests_passed` is this and a zero exit code. Without the first half it means "the
+    command succeeded", so `run_sandbox(["ls"])` reported a passing suite for a command that
+    ran nothing — a fabricated test result the system produced by itself.
+
+    Read by the same parser as the risk gate on purpose: a second walk written separately is
+    exactly how `-Smtimeit` got past a gate that was looking for the token `-m`.
+    """
+    assert runs_tests(argv) is expected
 
 
 @pytest.mark.parametrize(
@@ -332,3 +476,20 @@ def test_grant_to_changes_ownership_of_the_whole_tree(repo: Path) -> None:
         workspace.grant_to(65534, 65534)
         for path in workspace.path.rglob("*"):
             assert path.stat().st_uid == 65534
+
+
+def test_where_the_node_check_gives_up_it_gives_up_towards_refusing() -> None:
+    """Node's own options take separate values, so the first non-option word is not reliably
+    the script: `node --test-reporter spec --test x.js` stops at `spec` and reports False for
+    a suite that really ran.
+
+    Asserted rather than left implicit, because the choice is the point. Scanning the whole
+    argv would fix this and make `node app.js --test` report a pass for a script that was
+    handed `--test` as a string — and between calling a real pass unverified and claiming a
+    pass that never happened, only the second is a disqualifier.
+    """
+    assert runs_tests(["node", "--test-reporter", "spec", "--test", "x.js"]) is False
+    assert runs_tests(["node", "-r", "./setup.cjs", "--test", "x.js"]) is False
+    assert runs_tests(["node", "--test-reporter=spec", "--test", "x.js"]) is True, (
+        "the joined spelling keeps the value out of the way, so this one is decidable"
+    )

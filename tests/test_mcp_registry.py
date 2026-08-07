@@ -275,3 +275,169 @@ def test_the_registry_module_holds_no_domain_import() -> None:
     text = Path(source).read_text()
     for forbidden in ("packages.rag", "packages.sandbox", "packages.agent"):
         assert forbidden not in text
+
+
+# --- background work a failing tool leaves behind --------------------------------------------
+
+
+async def test_a_tool_that_fails_before_it_starts_leaves_no_task_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`run_task` starts a pump task so progress notifications go out in order, and it used
+    to build the provider *after* that. A ProviderUnavailableError then propagated with the
+    pump already scheduled and no `finally` reached, so it parked on an empty queue for the
+    life of the process, holding the Reporter and the session behind it.
+
+    Measured before the fix: five failed calls, five pending tasks.
+    """
+    from packages.agent import providers
+    from packages.core.config import Settings
+    from packages.core.errors import ProviderUnavailableError, SentinelError
+    from packages.mcp_server import context as context_module
+
+    class NoProvider:
+        settings = Settings(_env_file=None)
+
+    def unavailable(_settings: Any) -> Any:
+        raise ProviderUnavailableError("no provider", hint="set DEFAULT_PROVIDER=deterministic")
+
+    monkeypatch.setattr(context_module, "get_context", NoProvider)
+    monkeypatch.setattr(providers, "build_provider", unavailable)
+
+    before = set(asyncio.all_tasks())
+    with pytest.raises(SentinelError) as excinfo:
+        await invoke("run_task", {"task_id": "t1", "prompt": "hello", "target_files": []})
+    assert excinfo.value.code is ErrorCode.PROVIDER_UNAVAILABLE
+
+    leaked = [task for task in asyncio.all_tasks() - before if not task.done()]
+    assert leaked == [], f"{len(leaked)} task(s) still running after the tool failed"
+
+
+class _FakeSession:
+    """A session whose `send_progress_notification` behaves however a test needs it to."""
+
+    def __init__(self, behaviour: str) -> None:
+        self.behaviour = behaviour
+        self.sent = 0
+
+    async def send_progress_notification(self, **_kwargs: Any) -> None:
+        self.sent += 1
+        if self.behaviour == "raise":
+            raise ConnectionResetError("the client went away mid-run")
+        if self.behaviour == "block":
+            await asyncio.Event().wait()
+
+
+def _stub_the_loop(monkeypatch: pytest.MonkeyPatch, steps: int = 7) -> None:
+    """Replace the agent loop with one that only records steps.
+
+    What is under test is the pump's error and cancellation discipline, and a real loop would
+    bring an embedder, a provider and a repository along to prove nothing about it.
+    """
+    from packages.agent import loop as loop_module
+    from packages.agent import providers
+    from packages.agent.loop import Step, StepRecord, StepStatus, TaskReport
+    from packages.mcp_server import context as context_module
+
+    class FakeLoop:
+        def __init__(self, _provider: Any, _call: Any, persist: Any) -> None:
+            self._persist = persist
+
+        async def run(self, task_id: str, prompt: str, _targets: list[str]) -> TaskReport:
+            records = [
+                StepRecord(ordinal=ordinal, step=Step.ANALYSE, status=StepStatus.OK, summary="done")
+                for ordinal in range(steps)
+            ]
+            for record in records:
+                self._persist(task_id, record)
+            return TaskReport(task_id=task_id, prompt=prompt, status=StepStatus.OK, steps=records)
+
+    monkeypatch.setattr(loop_module, "AgentLoop", FakeLoop)
+    monkeypatch.setattr(providers, "build_provider", lambda _settings: object())
+    monkeypatch.setattr(context_module, "get_context", lambda: type("C", (), {"settings": None}))
+
+
+def _reporting(behaviour: str) -> Any:
+    from packages.mcp_server import progress
+
+    session = _FakeSession(behaviour)
+    binding = progress.reporting(
+        type("Ctx", (), {"session": session})(), {"progress_token": "t"}, 7.0
+    )
+    return session, binding
+
+
+async def test_a_client_that_disconnected_does_not_discard_the_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pump only reports on the run; it must not decide its outcome.
+
+    A client that closes the stream mid-run makes `send_progress_notification` raise, and
+    `finally: await pumping` re-raised that in place of a report the loop had already spent
+    up to three minutes producing. When the loop failed for its own reasons it was worse: the
+    transport error replaced the exception an operator needed to see.
+    """
+    from packages.mcp_server import tools
+
+    _stub_the_loop(monkeypatch)
+    session, binding = _reporting("raise")
+    with binding:
+        result = await tools.run_task(
+            tools.RunTaskInput(task_id="t1", prompt="Describe it.", target_files=[])
+        )
+
+    assert session.sent >= 1, "the pump never tried to send, so this proves nothing"
+    assert len(result.report.steps) == 7
+
+
+async def test_a_blocked_progress_channel_cannot_hold_the_result_hostage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`invoke`'s timeout has already fired by the time this `finally` runs, so an unbounded
+    `await pumping` hung past it and produced no envelope at all — the tool simply never
+    returned."""
+    from packages.mcp_server import tools
+
+    _stub_the_loop(monkeypatch)
+    monkeypatch.setattr(tools, "PUMP_DRAIN_S", 0.2)
+    session, binding = _reporting("block")
+    with binding:
+        result = await asyncio.wait_for(
+            tools.run_task(
+                tools.RunTaskInput(task_id="t1", prompt="Describe it.", target_files=[])
+            ),
+            timeout=10,
+        )
+
+    assert session.sent == 1, "the first send should have parked, blocking the rest"
+    assert len(result.report.steps) == 7
+
+
+async def test_cancelling_a_run_still_cancels_it_while_the_pump_is_draining(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Swallowing the cancellation to protect the report protects it too well.
+
+    `invoke`'s deadline arrives as a cancellation, and a drain that catches it and returns
+    normally hands back a successful result for work that was stopped — the tool reporting a
+    run it did not finish. Bounded and swallowed applies to the pump's own failures only.
+    """
+    from packages.mcp_server import tools
+
+    _stub_the_loop(monkeypatch)
+    monkeypatch.setattr(tools, "PUMP_DRAIN_S", 30.0)
+    _session, binding = _reporting("block")
+
+    async def call() -> Any:
+        with binding:
+            return await tools.run_task(
+                tools.RunTaskInput(task_id="t1", prompt="Describe it.", target_files=[])
+            )
+
+    running = asyncio.create_task(call())
+    await asyncio.sleep(0.05)  # let it reach the drain
+    running.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert running.cancelled(), "the cancellation was absorbed and reported as a result"
