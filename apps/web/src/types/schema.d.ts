@@ -145,10 +145,11 @@ export interface paths {
         put?: never;
         /**
          * Create Task
-         * @description The agent runs inside the MCP server; this route is a client of it.
+         * @description Starts the run and returns. The client watches `/tasks/{id}/events`.
          *
-         *     Importing the agent here to run the loop would make the boundary a naming
-         *     convention, and the AST test that guards it would be enforcing nothing.
+         *     The agent runs inside the MCP server; this route is a client of it. Importing the
+         *     agent here would make the boundary a naming convention, and the AST test that
+         *     guards it would be enforcing nothing.
          */
         post: operations["create_task_api_tasks_post"];
         delete?: never;
@@ -164,8 +165,36 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get Task */
+        /**
+         * Get Task
+         * @description One shape whether it is running, finished or failed, so a client polling this as
+         *     an SSE fallback never has to branch on a status code.
+         */
         get: operations["get_task_api_tasks__task_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tasks/{task_id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Task Events
+         * @description The step timeline, live.
+         *
+         *     `X-Accel-Buffering` and the disabled cache are for the proxies in front of this: a
+         *     buffered SSE stream arrives all at once at the end, which looks exactly like the
+         *     blocking call this replaced.
+         */
+        get: operations["task_events_api_tasks__task_id__events_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -211,8 +240,8 @@ export interface paths {
         put?: never;
         /**
          * Reject
-         * @description Forgetting the report is what makes the rejection stick: `approve` will not mint
-         *     a token for a task it cannot find.
+         * @description Forgetting the run is what makes the rejection stick: `approve` will not mint a
+         *     token for a task it cannot find.
          */
         post: operations["reject_api_tasks__task_id__reject_post"];
         delete?: never;
@@ -258,7 +287,7 @@ export interface components {
             /** Quarantined Count */
             quarantined_count: number;
             /** Notice */
-            notice?: string | null;
+            notice: string | null;
         };
         /** Applied */
         Applied: {
@@ -359,7 +388,7 @@ export interface components {
         DocumentList: {
             /** Documents */
             documents: components["schemas"]["Document"][];
-            totals?: components["schemas"]["IndexStats"] | null;
+            totals: components["schemas"]["IndexStats"] | null;
         };
         /** ErrorBody */
         ErrorBody: {
@@ -535,6 +564,20 @@ export interface components {
             /** Max Processes */
             max_processes: number;
         };
+        /**
+         * Step
+         * @description One entry in the live timeline, as it arrives over MCP progress notifications.
+         */
+        Step: {
+            /** Ordinal */
+            ordinal: number;
+            /** Total */
+            total: number;
+            /** Step */
+            step: string;
+            /** Summary */
+            summary: string;
+        };
         /** StepRecord */
         StepRecord: {
             /** Ordinal */
@@ -586,7 +629,21 @@ export interface components {
             /** Documents */
             documents?: components["schemas"]["Document"][];
         };
-        /** TaskReport */
+        /** TaskAccepted */
+        TaskAccepted: {
+            /** Task Id */
+            task_id: string;
+            /**
+             * Status
+             * @constant
+             */
+            status: "running";
+        };
+        /**
+         * TaskReport
+         * @description No defaults: this is always built from a complete `run_task` payload, and a default
+         *     would make every list optional in the generated client for no reason.
+         */
         TaskReport: {
             /** Task Id */
             task_id: string;
@@ -594,15 +651,15 @@ export interface components {
             prompt: string;
             /** Status */
             status: string;
-            plan?: components["schemas"]["Plan"] | null;
+            plan: components["schemas"]["Plan"] | null;
             /** Evidence */
-            evidence?: components["schemas"]["Evidence"][];
+            evidence: components["schemas"]["Evidence"][];
             /** Quarantined Sources */
-            quarantined_sources?: string[];
+            quarantined_sources: string[];
             /** Patch Id */
-            patch_id?: string | null;
+            patch_id: string | null;
             /** Unified Diff */
-            unified_diff?: string | null;
+            unified_diff: string | null;
             /** Execution Status */
             execution_status: string;
             /** Tests Passed */
@@ -610,11 +667,11 @@ export interface components {
             /** Execution Summary */
             execution_summary: string;
             /** Risk Notes */
-            risk_notes?: string[];
+            risk_notes: string[];
             /** Critique */
             critique: string;
             /** Steps */
-            steps?: components["schemas"]["StepRecord"][];
+            steps: components["schemas"]["StepRecord"][];
             /** Awaiting Approval */
             awaiting_approval: boolean;
         };
@@ -624,6 +681,24 @@ export interface components {
             prompt: string;
             /** Target Files */
             target_files?: string[];
+        };
+        /**
+         * TaskState
+         * @description The same shape running, finished or failed, so a client polling this never branches
+         *     on a status code to find out which fields exist.
+         */
+        TaskState: {
+            /** Task Id */
+            task_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "running" | "done" | "failed";
+            /** Steps */
+            steps: components["schemas"]["Step"][];
+            report: components["schemas"]["TaskReport"] | null;
+            error: components["schemas"]["ErrorBody"] | null;
         };
         /** ToolSummary */
         ToolSummary: {
@@ -863,12 +938,12 @@ export interface operations {
         };
         responses: {
             /** @description Successful Response */
-            200: {
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["TaskReport"];
+                    "application/json": components["schemas"]["TaskAccepted"];
                 };
             };
             /** @description Validation Error */
@@ -899,7 +974,38 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["TaskReport"];
+                    "application/json": components["schemas"]["TaskState"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    task_events_api_tasks__task_id__events_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                task_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description `step` events, then a terminal `report` or `error`. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
                 };
             };
             /** @description Validation Error */

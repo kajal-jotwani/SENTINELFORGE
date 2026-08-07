@@ -1,14 +1,16 @@
 """Every route, and nothing else. Each one turns a request into a tool call."""
 
+import asyncio
 import uuid
-from collections import OrderedDict
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Request
+from sse_starlette.sse import EventSourceResponse
 
 from packages.core.config import Settings
 from packages.core.errors import NotFoundError, SentinelError, UnauthorizedError
 
+from . import tasks
 from .mcp_client import McpClient
 from .models import (
     Answer,
@@ -18,20 +20,20 @@ from .models import (
     AuditTrail,
     Deleted,
     DocumentList,
+    ErrorBody,
     Health,
     Ingested,
     IngestRequest,
     Rejected,
     SandboxRequest,
     SandboxRun,
+    Step,
     System,
+    TaskAccepted,
     TaskReport,
     TaskRequest,
+    TaskState,
 )
-
-# One instance holds reports in memory; the free tier has no persistent disk (§3.1), and a
-# bound is what stops a long-lived process accumulating every report ever produced.
-MAX_REMEMBERED_TASKS = 50
 
 
 def mcp(request: Request) -> McpClient:
@@ -39,9 +41,9 @@ def mcp(request: Request) -> McpClient:
     return client
 
 
-def tasks(request: Request) -> "OrderedDict[str, dict[str, Any]]":
-    store: OrderedDict[str, dict[str, Any]] = request.app.state.tasks
-    return store
+def runs(request: Request) -> tasks.Registry:
+    registry: tasks.Registry = request.app.state.tasks
+    return registry
 
 
 def build(settings: Settings) -> APIRouter:
@@ -148,29 +150,63 @@ def build(settings: Settings) -> APIRouter:
 
     # --- tasks --------------------------------------------------------------------
 
-    @router.post("/tasks", tags=["tasks"], dependencies=guard)
-    async def create_task(request: Request, payload: TaskRequest) -> TaskReport:
-        """The agent runs inside the MCP server; this route is a client of it.
+    @router.post("/tasks", status_code=202, tags=["tasks"], dependencies=guard)
+    async def create_task(request: Request, payload: TaskRequest) -> TaskAccepted:
+        """Starts the run and returns. The client watches `/tasks/{id}/events`.
 
-        Importing the agent here to run the loop would make the boundary a naming
-        convention, and the AST test that guards it would be enforcing nothing.
+        The agent runs inside the MCP server; this route is a client of it. Importing the
+        agent here would make the boundary a naming convention, and the AST test that
+        guards it would be enforcing nothing.
         """
         task_id = uuid.uuid4().hex[:16]
-        result = await mcp(request).call(
-            "run_task",
-            {"task_id": task_id, "prompt": payload.prompt, "target_files": payload.target_files},
+        run = runs(request).start(task_id, payload.prompt)
+        # Held on the app so the reference survives this request; without it the task is
+        # only weakly referenced and can be collected mid-run.
+        request.app.state.running.add(
+            asyncio.create_task(tasks.execute(mcp(request), run, payload.target_files))
         )
-        report: dict[str, Any] = result["report"]
-
-        store = tasks(request)
-        store[task_id] = report
-        while len(store) > MAX_REMEMBERED_TASKS:
-            store.popitem(last=False)
-        return TaskReport.model_validate(report)
+        return TaskAccepted(task_id=task_id, status="running")
 
     @router.get("/tasks/{task_id}", tags=["tasks"])
-    async def get_task(request: Request, task_id: str) -> TaskReport:
-        return TaskReport.model_validate(_known_task(request, task_id))
+    async def get_task(request: Request, task_id: str) -> TaskState:
+        """One shape whether it is running, finished or failed, so a client polling this as
+        an SSE fallback never has to branch on a status code."""
+        run = runs(request).get(task_id)
+        return TaskState(
+            task_id=run.task_id,
+            status=run.status,
+            steps=[Step.model_validate(step.__dict__) for step in run.steps],
+            report=TaskReport.model_validate(run.report) if run.report else None,
+            error=ErrorBody.model_validate(run.error) if run.error else None,
+        )
+
+    @router.get(
+        "/tasks/{task_id}/events",
+        tags=["tasks"],
+        response_class=EventSourceResponse,
+        # Declared by hand: FastAPI models one JSON body, and this is a sequence of frames.
+        # Left undeclared the document says nothing at all here, and a generated client
+        # would type the stream as JSON and parse the first frame as the whole response.
+        responses={
+            200: {
+                "description": "`step` events, then a terminal `report` or `error`.",
+                "content": {"text/event-stream": {"schema": {"type": "string"}}},
+            }
+        },
+    )
+    async def task_events(request: Request, task_id: str) -> EventSourceResponse:
+        """The step timeline, live.
+
+        `X-Accel-Buffering` and the disabled cache are for the proxies in front of this: a
+        buffered SSE stream arrives all at once at the end, which looks exactly like the
+        blocking call this replaced.
+        """
+        run = runs(request).get(task_id)
+        return EventSourceResponse(
+            tasks.events(run),
+            ping=tasks.HEARTBEAT_S,
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @router.post("/tasks/{task_id}/approve", tags=["tasks"], dependencies=guard)
     async def approve(request: Request, task_id: str, payload: ApproveRequest) -> Applied:
@@ -182,11 +218,11 @@ def build(settings: Settings) -> APIRouter:
         a `patch_id` read out of the audit trail would be approvable against any task id at
         all, which is a signature on a document nobody chose.
         """
-        report = _known_task(request, task_id)
-        if report.get("patch_id") != payload.patch_id:
+        run = runs(request).get(task_id)
+        if not run.report or run.report.get("patch_id") != payload.patch_id:
             raise NotFoundError(
                 f"task {task_id} did not propose patch {payload.patch_id}",
-                hint="approve the patch_id from this task's own report",
+                hint="approve the patch_id from this task's own report, once it has finished",
             )
 
         client = mcp(request)
@@ -206,10 +242,10 @@ def build(settings: Settings) -> APIRouter:
 
     @router.post("/tasks/{task_id}/reject", tags=["tasks"], dependencies=guard)
     async def reject(request: Request, task_id: str) -> Rejected:
-        """Forgetting the report is what makes the rejection stick: `approve` will not mint
-        a token for a task it cannot find."""
-        _known_task(request, task_id)
-        del tasks(request)[task_id]
+        """Forgetting the run is what makes the rejection stick: `approve` will not mint a
+        token for a task it cannot find."""
+        runs(request).get(task_id)
+        runs(request).drop(task_id)
         return Rejected(task_id=task_id, status="rejected")
 
     # --- sandbox ------------------------------------------------------------------
@@ -229,13 +265,3 @@ def build(settings: Settings) -> APIRouter:
         )
 
     return router
-
-
-def _known_task(request: Request, task_id: str) -> dict[str, Any]:
-    report = tasks(request).get(task_id)
-    if report is None:
-        raise NotFoundError(
-            f"no task {task_id!r}",
-            hint="create a task with POST /api/tasks; reports are kept in memory only",
-        )
-    return report

@@ -141,7 +141,7 @@ class System(BaseModel):
 
 class DocumentList(BaseModel):
     documents: list[Document]
-    totals: IndexStats | None = None
+    totals: IndexStats | None
 
 
 class InjectionSummary(BaseModel):
@@ -179,7 +179,7 @@ class Answer(BaseModel):
     question: str
     citations: list[Citation]
     quarantined_count: int
-    notice: str | None = None
+    notice: str | None
 
 
 class PlanStep(BaseModel):
@@ -208,21 +208,49 @@ class StepRecord(BaseModel):
 
 
 class TaskReport(BaseModel):
+    """No defaults: this is always built from a complete `run_task` payload, and a default
+    would make every list optional in the generated client for no reason."""
+
     task_id: str
     prompt: str
     status: str
-    plan: Plan | None = None
-    evidence: list[Evidence] = Field(default_factory=list)
-    quarantined_sources: list[str] = Field(default_factory=list)
-    patch_id: str | None = None
-    unified_diff: str | None = None
+    plan: Plan | None
+    evidence: list[Evidence]
+    quarantined_sources: list[str]
+    patch_id: str | None
+    unified_diff: str | None
     execution_status: str
     tests_passed: bool
     execution_summary: str
-    risk_notes: list[str] = Field(default_factory=list)
+    risk_notes: list[str]
     critique: str
-    steps: list[StepRecord] = Field(default_factory=list)
+    steps: list[StepRecord]
     awaiting_approval: bool
+
+
+class TaskAccepted(BaseModel):
+    task_id: str
+    status: Literal["running"]
+
+
+class Step(BaseModel):
+    """One entry in the live timeline, as it arrives over MCP progress notifications."""
+
+    ordinal: int
+    total: int
+    step: str
+    summary: str
+
+
+class TaskState(BaseModel):
+    """The same shape running, finished or failed, so a client polling this never branches
+    on a status code to find out which fields exist."""
+
+    task_id: str
+    status: Literal["running", "done", "failed"]
+    steps: list[Step]
+    report: TaskReport | None
+    error: ErrorBody | None
 
 
 class Rejected(BaseModel):

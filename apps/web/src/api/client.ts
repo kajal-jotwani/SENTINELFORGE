@@ -19,7 +19,8 @@ import type {
   Rejected,
   SandboxRun,
   System,
-  TaskReport,
+  TaskAccepted,
+  TaskState,
 } from "../types";
 
 export class ApiError extends Error {
@@ -84,8 +85,8 @@ export const api = {
     post<Answer>("/api/ask", body),
 
   createTask: (body: { prompt: string; target_files: string[] }) =>
-    post<TaskReport>("/api/tasks", body),
-  task: (id: string) => request<TaskReport>(`/api/tasks/${encodeURIComponent(id)}`),
+    post<TaskAccepted>("/api/tasks", body),
+  task: (id: string) => request<TaskState>(`/api/tasks/${encodeURIComponent(id)}`),
   approve: (id: string, patchId: string) =>
     post<Applied>(`/api/tasks/${encodeURIComponent(id)}/approve`, { patch_id: patchId }),
   reject: (id: string) => post<Rejected>(`/api/tasks/${encodeURIComponent(id)}/reject`),

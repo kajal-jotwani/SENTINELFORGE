@@ -22,12 +22,17 @@ from packages.core.errors import InvalidInputError, NotFoundError, SentinelError
 from packages.core.logging import REQUEST_ID_META_KEY, bind_request_id
 
 from . import tools  # noqa: F401 — importing registers the tools
+from .progress import reporting
 from .prompts import DEFAULT_CONSTRAINTS, render_code_task
 from .registry import REGISTRY
 from .resources import MANIFEST_URI, render_manifest
 
 SERVER_NAME = "sentinelforge"
 SERVER_VERSION = VERSION
+
+# The denominator for progress. `run_task` is the only streaming tool and its loop is a
+# fixed seven steps (§7.1), so a client can render a real bar rather than a spinner.
+AGENT_STEPS = 7.0
 
 INSTRUCTIONS = (
     "SentinelForge indexes documents and a code repository locally, answers questions with "
@@ -64,7 +69,9 @@ async def _list_tools(
     )
 
 
-async def _call_tool(_context: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
+async def _call_tool(context: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
+    """`context` is the SDK's `ServerRequestContext`, annotated `Any` because the class is
+    not re-exported from a public module and mypy refuses the private import."""
     from .registry import invoke
 
     # §9.4: one id traces an HTTP request through the protocol boundary into an execution.
@@ -74,7 +81,8 @@ async def _call_tool(_context: Any, params: types.CallToolRequestParams) -> type
     bind_request_id(str(supplied) if isinstance(supplied, str) else None)
 
     try:
-        payload = await invoke(params.name, params.arguments)
+        with reporting(context, params.meta, total=AGENT_STEPS):
+            payload = await invoke(params.name, params.arguments)
     except SentinelError as exc:
         return _error_result(exc)
 

@@ -4,11 +4,10 @@ Secure defaults (§9.3) are middleware rather than per-route decorators, so a ro
 later inherits them instead of remembering them.
 """
 
+import asyncio
 import contextlib
-from collections import OrderedDict
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,7 +18,7 @@ from packages.core.config import Settings, get_settings
 from packages.core.errors import SentinelError
 from packages.core.logging import configure_logging
 
-from . import bootstrap, errors, routes
+from . import bootstrap, errors, routes, tasks
 from .mcp_client import McpClient
 from .middleware import BodySizeMiddleware, RateLimitMiddleware, RequestIdMiddleware
 
@@ -34,7 +33,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         client = McpClient(settings=resolved)
         app.state.mcp = client
-        app.state.tasks = OrderedDict[str, dict[str, Any]]()
+        app.state.tasks = tasks.Registry()
+        # Strong references to in-flight runs. `asyncio.create_task` only keeps a weak one,
+        # so without this a task can be collected mid-run.
+        app.state.running = set[asyncio.Task[None]]()
         app.state.settings = resolved
         # A boundary that fails to start is reported by /api/health as degraded rather than
         # crashing the process: a server that can say why it is broken beats one that is
