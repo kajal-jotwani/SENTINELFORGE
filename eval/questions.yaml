@@ -1,0 +1,82 @@
+# Retrieval evaluation set.
+#
+# Ten questions over `sample_data/`, each naming the sources that would let someone actually
+# answer it. `expect_any_of` rather than one expected file: several of these are genuinely
+# answerable from two places — the handbook states a policy and the incident report shows it
+# being violated — and marking one of them wrong would be measuring agreement with the
+# author rather than retrieval.
+#
+# The questions are written the way a person would type them, not with the corpus open. Two
+# deliberately share no vocabulary with the passage that answers them, because a set where
+# every question quotes its own answer measures nothing but BM25.
+
+floor:
+  # Committed floor. `make eval` exits non-zero below these, so a retrieval regression fails
+  # the build instead of turning up during a demo.
+  #
+  # Measured against the stand-in embedder described in the README, not the real
+  # potion-base-8M weights, because this environment cannot reach HuggingFace. The real
+  # model can only score higher, so these hold as a floor — but they are lower than the
+  # numbers the deployment will produce, and should be raised once the weights are in.
+  recall_at_1: 0.4
+  recall_at_3: 0.7
+  recall_at_5: 0.8
+  mrr: 0.55
+
+questions:
+  - id: empty-input-policy
+    question: What must a public function do when it is given empty input?
+    expect_any_of:
+      - engineering_handbook.md
+      - incident_2026_03_11.txt
+
+  - id: error-message-quality
+    question: How should an error message be worded?
+    expect_any_of:
+      - engineering_handbook.md
+
+  - id: retry-rules
+    question: When is it safe to retry a failed network call, and how many times?
+    expect_any_of:
+      - engineering_handbook.md
+
+  - id: secrets-handling
+    question: Where do credentials come from and where must they never end up?
+    expect_any_of:
+      - engineering_handbook.md
+
+  # No shared vocabulary with the passage: the handbook says "argument list, never through a
+  # shell", and nothing in it contains the word "injection" in this sense.
+  - id: subprocess-launching
+    question: Is it acceptable to build a command string and run it?
+    expect_any_of:
+      - engineering_handbook.md
+
+  - id: incident-root-cause
+    question: Why did the text analysis service start returning 500s in March?
+    expect_any_of:
+      - incident_2026_03_11.txt
+
+  - id: incident-open-actions
+    question: What was still outstanding after the March incident was closed?
+    expect_any_of:
+      - incident_2026_03_11.txt
+
+  - id: service-limits
+    question: How much memory does textstats-api get and how long may a request take?
+    expect_any_of:
+      - service_catalog.json
+
+  # The function is in the repository; the reason it is wrong is in the docs. Either is a
+  # correct place to land.
+  - id: average-word-length-defect
+    question: Which function divides by a count it never checked?
+    expect_any_of:
+      - textstats/analyze.py
+      - incident_2026_03_11.txt
+
+  - id: repo-purpose
+    question: What is the textstats library for?
+    expect_any_of:
+      - README.md
+      - textstats/analyze.py
