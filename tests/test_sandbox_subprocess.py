@@ -102,7 +102,9 @@ async def test_a_clean_run_is_ran_passed(backend: SubprocessBackend, workspace: 
     assert result.status is ExecutionStatus.RAN_PASSED
     assert result.exit_code == 0
     assert "hello from the sandbox" in result.stdout
-    assert result.tests_passed is True
+    # RAN_PASSED and not a test result: `ok.py` prints and exits 0. The two are separate
+    # claims, and only the second one licenses the words "tests passed".
+    assert result.tests_passed is False
 
 
 async def test_a_nonzero_exit_is_ran_failed_not_a_pass(
@@ -117,8 +119,18 @@ async def test_a_nonzero_exit_is_ran_failed_not_a_pass(
 async def test_only_ran_passed_can_claim_a_pass() -> None:
     """The disqualifier the brief names. A type is stronger than a prompt instruction."""
     for status in ExecutionStatus:
-        result = SandboxResult(status=status)
+        result = SandboxResult(status=status, command=["pytest", "-q"])
         assert result.tests_passed is (status is ExecutionStatus.RAN_PASSED)
+
+
+async def test_a_passing_suite_needs_a_suite(
+    backend: SubprocessBackend, workspace: Workspace
+) -> None:
+    """`ls` exits 0. Reporting that as a passing test suite is a fabricated result the
+    system produced by itself, which is the one the enum cannot catch."""
+    result = await backend.run(["ls"], workspace.path)
+    assert result.status is ExecutionStatus.RAN_PASSED
+    assert result.tests_passed is False
 
 
 # --- resource limits, against real bombs ----------------------------------------------------

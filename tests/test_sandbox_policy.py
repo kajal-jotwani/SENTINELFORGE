@@ -19,6 +19,7 @@ from packages.sandbox.policy import (
     check_command,
     check_writable,
     classify,
+    runs_tests,
 )
 from packages.sandbox.workspace import Workspace
 
@@ -106,12 +107,96 @@ def test_a_module_that_can_express_anything_needs_approval_too(module: str) -> N
     assert classify(["python", "-m", module, "-s", "import os"]) is RiskClass.HIGH_RISK
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["python", "-Ic", "import os"],
+        ["python", "-Ec", "import os"],
+        ["python", "-Sc", "import os"],
+        ["python", "-IEsSc", "import os"],
+        ["python", "-Sm", "timeit"],
+        ["python", "-Smtimeit"],
+        ["python", "-I", "-m", "timeit"],
+        ["python3", "-S", "-c", "import os"],
+    ],
+)
+def test_clustered_short_options_do_not_slip_past_the_gate(argv: list[str]) -> None:
+    """CPython clusters short options, so `-Ic` is `-c` by another spelling.
+
+    Measured before this was fixed: `python -Ic '<any source>'` classified SAFE and ran
+    arbitrary code through an unauthenticated route — and because `-I` implies `-E` and `-S`
+    skips `site`, `sitecustomize` never loaded, so the socket block was gone too. Matching
+    the token `"-c"` gated the spelling, not the capability.
+    """
+    assert classify(argv) is not RiskClass.SAFE
+
+
+@pytest.mark.parametrize("flag", ["-I", "-E", "-S", "-IE", "-Sq"])
+def test_flags_that_disable_the_socket_block_are_refused_outright(flag: str) -> None:
+    """Denied, not escalated. `sitecustomize` is where the network control lives, and a run
+    with it silently absent is not something to ask a human to approve."""
+    assert classify(["python", flag, "-m", "pytest"]) is RiskClass.DENIED
+
+
+def test_an_unrecognised_interpreter_flag_fails_closed() -> None:
+    """A list of inert flags nobody will remember to update has to default to refusing."""
+    assert classify(["python", "-X", "importtime", "-m", "pytest"]) is not RiskClass.SAFE
+    assert classify(["python", "--jit", "-m", "pytest"]) is not RiskClass.SAFE
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["pytest", "-q", "/tmp/somewhere-else"],  # noqa: S108
+        ["python", "/etc/passwd"],
+        ["python", "-m", "pytest", "../outside"],
+        ["pytest", "--rootdir", "/etc"],
+    ],
+)
+def test_no_command_may_name_a_path_outside_the_workspace(argv: list[str]) -> None:
+    """Containment used to apply only to `ls` and `cat`, which left the two commands that
+    actually execute what they are given free to reach the host.
+
+    Measured before the fix: `pytest -q /tmp/<dir>` imported and ran a host file and came
+    back `ran_passed` — which also laundered an unrelated always-green suite into a passing
+    execution status.
+    """
+    assert classify(argv) is RiskClass.DENIED
+
+
 def test_the_module_the_workflow_needs_is_still_free() -> None:
     """A control that stops the agent running its own tests is not a control worth having."""
     assert classify(["python", "-m", "pytest", "-q"]) is RiskClass.SAFE
     assert classify(["python", "-m", "unittest"]) is RiskClass.SAFE
     assert classify(["python", "-mpytest"]) is RiskClass.SAFE, "the joined spelling too"
     assert classify(["python", "-mtimeit"]) is RiskClass.HIGH_RISK
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["pytest", "-q"], True),
+        (["python", "-m", "pytest", "-q"], True),
+        (["python", "-mpytest"], True),
+        (["python", "-qm", "unittest"], True),
+        (["node", "--test"], True),
+        (["ls"], False),
+        (["cat", "--version"], False),
+        (["python", "build.py"], False),
+        (["python", "-m", "timeit"], False),
+        (["node", "build.js"], False),
+        ([], False),
+    ],
+)
+def test_only_a_test_runner_can_produce_a_test_result(argv: list[str], expected: bool) -> None:
+    """`tests_passed` is this and a zero exit code. Without the first half it means "the
+    command succeeded", so `run_sandbox(["ls"])` reported a passing suite for a command that
+    ran nothing — a fabricated test result the system produced by itself.
+
+    Read by the same parser as the risk gate on purpose: a second walk written separately is
+    exactly how `-Smtimeit` got past a gate that was looking for the token `-m`.
+    """
+    assert runs_tests(argv) is expected
 
 
 @pytest.mark.parametrize(
