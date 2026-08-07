@@ -15,6 +15,7 @@ key is not.
 """
 
 import re
+from collections.abc import Iterator
 
 from pydantic import BaseModel, ConfigDict
 
@@ -76,29 +77,55 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-# Beyond this, a line is not prose and not an assignment — it is a minified bundle or a
-# base64 blob. Scanning it costs more than it can find, and every pattern here is linear only
-# because nothing forces it to backtrack across a line this long.
+# Exactly one pattern here is superlinear in line length: `url with credentials`, whose two
+# `[^\s:/@]+` runs backtrack against each other. Measured at 3.6-4x per doubling — a single
+# `max_output_bytes` line took 66 seconds, on the server, after the sandbox's own wall clock
+# had already been spent. Every other pattern is linear at any length.
+#
+# So the cap is on *that pattern*, not on the line. Skipping the whole line was the cheap fix
+# and the wrong one: it let a real key ride through unredacted on a long line, and made
+# `propose` report no risk for a diff that hardcoded one — strictly less coverage than before
+# the DoS was fixed, on the control the fix was protecting.
+SUPERLINEAR_PATTERNS = frozenset({"url with credentials"})
 MAX_SCANNED_LINE = 4_096
+
+
+def _matches(text: str) -> Iterator[tuple[str, re.Match[str]]]:
+    """Every pattern's matches over the whole text, superlinear ones bounded per line.
+
+    Whole text, so `\\s*` can still cross a newline: `api_key:` on one line and its value on
+    the next is how a YAML or TOML config holds a key, and running line by line silently
+    stopped finding those. Measured at 83 ms for a hostile 256 KB blob, which is the cost of
+    keeping that coverage.
+    """
+    for label, pattern in _PATTERNS:
+        if label not in SUPERLINEAR_PATTERNS:
+            yield from ((label, match) for match in pattern.finditer(text))
+            continue
+        offset = 0
+        for line in text.split("\n"):
+            if len(line) <= MAX_SCANNED_LINE:
+                for match in pattern.finditer(line):
+                    yield label, _shifted(pattern, text, offset + match.start())
+            offset += len(line) + 1
+
+
+def _shifted(pattern: re.Pattern[str], text: str, position: int) -> re.Match[str]:
+    found = pattern.search(text, position)
+    assert found is not None  # noqa: S101 — it matched the same bytes a moment ago
+    return found
 
 
 def scan(text: str) -> list[Finding]:
     """Every key-shaped string in `text`, with the line it appeared on."""
-    findings: list[Finding] = []
-    for number, line in enumerate(text.splitlines(), start=1):
-        if len(line) > MAX_SCANNED_LINE:
-            continue
-        for label, pattern in _PATTERNS:
-            for match in pattern.finditer(line):
-                value = match.group(0)
-                findings.append(
-                    Finding(
-                        label=label,
-                        line=number,
-                        excerpt=_mask(value),
-                    )
-                )
-    return findings
+    return [
+        Finding(
+            label=label,
+            line=text.count("\n", 0, match.start()) + 1,
+            excerpt=_mask(match.group(0)),
+        )
+        for label, match in _matches(text)
+    ]
 
 
 def redact(text: str) -> str:
@@ -107,19 +134,11 @@ def redact(text: str) -> str:
     Removing it silently would leave a reader wondering whether the tool was working;
     naming the shape tells them what happened without reprinting the secret.
 
-    Line by line, and lines past `MAX_SCANNED_LINE` are passed through. This runs on sandbox
-    output — up to `max_output_bytes` of whatever a hostile program chose to print — so the
-    work it does has to be bounded by something other than the attacker's line length.
+    Applied from the end backwards so an earlier replacement cannot move a later offset.
     """
-    return "\n".join(
-        line if len(line) > MAX_SCANNED_LINE else _redact_line(line) for line in text.split("\n")
-    )
-
-
-def _redact_line(line: str) -> str:
-    for label, pattern in _PATTERNS:
-        line = pattern.sub(REDACTION.format(label=label), line)
-    return line
+    for label, match in sorted(_matches(text), key=lambda found: -found[1].start()):
+        text = text[: match.start()] + REDACTION.format(label=label) + text[match.end() :]
+    return text
 
 
 def _mask(value: str) -> str:

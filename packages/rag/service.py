@@ -120,7 +120,7 @@ class RagService:
         # hash short-circuits an unchanged re-ingest. The deployment rebuilds from
         # sample_data at every cold start (§3.1), so there is no long-lived index to migrate.
         chunks = [
-            chunk.model_copy(update={"text": strip_invisible(chunk.text)[0]})
+            chunk.model_copy(update={"text": strip_invisible(chunk.text)})
             for chunk in chunk_units(parse(filename, data, media_type))
         ]
 

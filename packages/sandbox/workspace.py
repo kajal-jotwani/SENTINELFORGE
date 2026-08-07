@@ -62,7 +62,7 @@ def _copy_regular_files_only(
     shutil.copy2(source, destination, follow_symlinks=False)
 
 
-def open_regular_file(target: Path, *, named: str, inside: str) -> IO[str]:
+def open_regular_file(target: Path, *, named: str, inside: str) -> IO[bytes]:
     """Open a file for writing, refusing to write *through* a symlink.
 
     `O_NOFOLLOW` is what closes the window between a containment check and the open: a
@@ -91,18 +91,18 @@ def open_regular_file(target: Path, *, named: str, inside: str) -> IO[str]:
                 detail=str(exc),
             ) from exc
         raise
-    return os.fdopen(descriptor, "w", encoding="utf-8")
+    return os.fdopen(descriptor, "wb")
 
 
-def truncate_and_write(handle: IO[str], content: str) -> None:
+def truncate_and_write(handle: IO[bytes], data: bytes) -> None:
     """Replace a file's contents through an already-open handle."""
     handle.truncate(0)
-    handle.write(content)
+    handle.write(data)
 
 
 def write_regular_file(target: Path, content: str, *, named: str, inside: str) -> None:
     with open_regular_file(target, named=named, inside=inside) as handle:
-        truncate_and_write(handle, content)
+        truncate_and_write(handle, content.encode("utf-8"))
 
 
 class Workspace:

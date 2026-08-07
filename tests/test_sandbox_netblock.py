@@ -287,3 +287,38 @@ def test_ordinary_code_is_not_redacted_as_a_credential(line: str) -> None:
     could not even tell what had been removed."""
     assert scan(line) == [], f"false positive on {line!r}"
     assert redact(line) == line
+
+
+def test_a_long_line_still_has_its_secrets_removed() -> None:
+    """Capping the *line* was the cheap fix for the quadratic scan and the wrong one: a key
+    on a long line then rode through `redact` unaltered into the UI, and `scan` returned
+    nothing so a diff hardcoding one proposed with no risk note. Strictly less coverage than
+    before the DoS was fixed, on the control the fix existed to protect.
+
+    Only the one superlinear pattern is skipped, and only on a long line.
+    """
+    from packages.sandbox.secrets import MAX_SCANNED_LINE
+
+    key = "sk-ant-" + "A" * 40
+    line = "x" * (MAX_SCANNED_LINE + 500) + " " + key
+
+    assert scan(line), "a key on a long line was not found"
+    assert key not in redact(line)
+
+
+def test_a_value_on_the_next_line_is_still_a_credential() -> None:
+    """`\\s*` has to be able to cross a newline: a YAML or TOML config puts the name on one
+    line and the value on the next, and matching line by line stopped finding those."""
+    value = "w" * 40
+    for text in (f"api_key:\n  {value}", f'secret =\n"{value}"'):
+        assert scan(text), f"missed {text.splitlines()[0]!r}"
+        assert value not in redact(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "no newline", "trailing\n", "crlf\r\nlines\r\n", "\n\n\n", "\u2028 sep"],
+)
+def test_redaction_is_exact_when_there_is_nothing_to_redact(text: str) -> None:
+    """It rebuilds the string, so it has to rebuild it byte for byte."""
+    assert redact(text) == text

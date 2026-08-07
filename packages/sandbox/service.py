@@ -14,7 +14,7 @@ thing that gets written.
 
 import sqlite3
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import IO
 
@@ -266,37 +266,51 @@ class SandboxService:
             return sorted(validated.files)
 
     def _write_all(self, files: dict[str, str]) -> None:
-        """Write every file, or none of them.
+        """Write the whole set, with every detectable failure moved in front of the first byte.
 
-        `patching.render` is all-or-nothing and this was not: a target that raised halfway
-        through left the earlier files on disk with the token already spent. Opening every
-        descriptor first moves each failure that can happen — the policy check, containment,
-        a symlink, a directory in the way, a name the filesystem rejects — in front of the
-        first byte written.
+        Three passes, in this order, because each one used to fail after something had already
+        been written:
 
-        `check_writable` is the other half, and its absence here was the real hole:
-        `Workspace.write` applied it and this path did not, so the policy was enforced on the
-        disposable copy and gone on the repository it exists to protect. `conftest.py` is on
-        the protected list, and one written here is imported by the next `pytest` on the host.
+        1. **Policy and containment for every path.** Its absence here was the real hole:
+           `Workspace.write` applied `check_writable` and this path did not, so the rule was
+           enforced on the disposable copy and gone on the repository it protects —
+           `conftest.py` is on the protected list, and one written here is imported by the
+           next `pytest` on the host. Run as a pre-pass rather than interleaved, or a refusal
+           on the third file leaves the first two created and empty.
+        2. **Encode everything.** A string that cannot be encoded would otherwise raise with
+           earlier files already rewritten.
+        3. **Open every target, then write.** `O_TRUNC` truncates at *open*, so opening and
+           writing in one pass emptied every earlier file when a later open failed.
+
+        What this does **not** promise: a write that fails mid-set — a full disk, an I/O
+        error — leaves earlier files rewritten and the failing one short. Nothing short of a
+        journal fixes that, and the `patch_rejected` audit event says which patch was in
+        flight when it happened.
         """
-        handles: list[tuple[IO[str], str]] = []
+        for path in files:
+            check_writable(path)
+            self._resolve_repo_path(path)  # containment, before anything is opened
+
+        encoded = {path: content.encode("utf-8") for path, content in files.items()}
+
+        handles: list[tuple[IO[bytes], bytes]] = []
         try:
-            for path, content in files.items():
-                check_writable(path)
-                self._resolve_repo_path(path)  # containment, before anything is opened
+            for path, data in encoded.items():
                 # The *unresolved* path, so O_NOFOLLOW can see a symlink: `_resolve_repo_path`
                 # returns where a link points, and writing there rewrote whatever it aimed at
                 # while the audit event named the link.
                 target = self.repo_root / path
                 target.parent.mkdir(parents=True, exist_ok=True)
-                handle = open_regular_file(target, named=path, inside="repository")
-                handles.append((handle, content))
+                handles.append((open_regular_file(target, named=path, inside="repository"), data))
 
-            for handle, content in handles:
-                truncate_and_write(handle, content)
+            for handle, data in handles:
+                truncate_and_write(handle, data)
         finally:
             for handle, _ in handles:
-                handle.close()
+                # Suppressed: a close() that raises here would replace the exception that
+                # actually stopped the apply, and `patch_rejected` would name the wrong cause.
+                with suppress(OSError):
+                    handle.close()
 
     # --- repository access ---------------------------------------------------------
 

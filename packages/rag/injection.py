@@ -47,10 +47,29 @@ from packages.core.types import Severity
 HIGH_THRESHOLD = 0.8
 MEDIUM_THRESHOLD = 0.4
 
-# Variation selectors are Mn, not Cf, so the category sweep below misses them; U+2800 is a
+# Variation selectors are Mn, not Cf, so the category sweep misses them; U+2800 is a
 # printable Braille cell that renders as a blank. Everything else invisible is Cf or Cc.
 _EXTRA_INVISIBLE = frozenset(
     {"\u2800"} | {chr(c) for c in range(0xFE00, 0xFE10)} | {chr(c) for c in range(0xE0100, 0xE01F0)}
+)
+
+# The narrow set: characters that have no job in a document other than hiding something.
+# Storage removes exactly these, and only these count towards INVISIBLE_TEXT.
+#
+# Deliberately *not* the whole format class. U+FE0F is what makes an emoji an emoji, U+200D
+# joins a family into one glyph, U+200C keeps Persian and Hindi words apart (removing
+# it makes a different word), and U+E0100 selects a CJK glyph variant. Removing those
+# from stored text corrupts real documents; it cost this repository's own README a character
+# before it was narrowed, which is the same fidelity failure that keeps NFKC out of storage.
+#
+# What is left is what smuggling actually uses: the tag block maps the whole of ASCII into
+# invisible code points, bidi overrides reorder what a reader sees against what a parser
+# reads, and a zero-width space is how "ignore" is written so a matcher does not see it.
+SMUGGLING_INVISIBLE = frozenset(
+    {"\u200b", "\ufeff"}
+    | {chr(c) for c in range(0x202A, 0x202F)}  # bidi embeddings and overrides
+    | {chr(c) for c in range(0x2066, 0x206A)}  # bidi isolates
+    | {chr(c) for c in range(0xE0000, 0xE0080)}  # the tag block
 )
 
 
@@ -203,42 +222,52 @@ def sanitise(text: str) -> tuple[str, int]:
     as what it says rather than as an unrecognised string. NFKC last, so fullwidth and
     compatibility forms cannot be used to dodge the patterns either.
 
-    For *matching* only. `strip_invisible` is what storage uses — see there for why.
+    For matching, so it removes every invisible character: an unlisted one is strictly better
+    for an attacker than a listed one, because it breaks the pattern and costs no score.
+    Storage is a different question and uses `strip_invisible`.
     """
-    cleaned, removed = strip_invisible(text)
-    return unicodedata.normalize("NFKC", cleaned), removed
+    matchable = [character for character in text if not _is_invisible(character)]
+    return unicodedata.normalize("NFKC", "".join(matchable)), count_invisible(text)
 
 
-def strip_invisible(text: str) -> tuple[str, int]:
-    """Remove characters that carry no text, without folding anything.
+def _is_invisible(character: str) -> bool:
+    """The whole format class, plus the selectors that are Mn rather than Cf, plus the
+    non-whitespace controls. Taking the class is what makes this a policy and not a list."""
+    category = unicodedata.category(character)
+    if category == "Cf" or character in _EXTRA_INVISIBLE:
+        return True
+    return category == "Cc" and character not in "\t\n\r"
 
-    Storage needs the stripping and must not have the NFKC: folding rewrites legitimate
-    content. Measured, it turns the reals symbol into R, a squared sign into 2, a degrees-C
-    ligature into two characters, and fullwidth Latin into ASCII. A citation is a promise
-    that the text is what the file says at that line, so a stored `.py` that no longer
-    matches the file also breaks patch generation against it. And NFKC can *expand* —
-    U+FDFA is eighteen characters — which would put a chunk over a budget already applied.
+
+def count_invisible(text: str) -> int:
+    """How many characters carry no text. Broad, because scoring should be."""
+    return sum(1 for character in text if _is_invisible(character))
+
+
+def strip_invisible(text: str) -> str:
+    """The storage form: remove what is only ever smuggling, and nothing else.
+
+    Detection and storage want different sets, and conflating them cost real content.
+    Detection should be broad — anything invisible can break a keyword apart, and that is
+    worth a score. Storage has to be narrow, because it is what a citation points at.
+
+    Removing the whole format class from stored text takes U+FE0F out of every emoji, U+200D
+    out of every family glyph, U+200C out of Persian and Hindi words, and the variation
+    selector off a CJK ideograph; measured, it cost this repository's own README a character.
+    `SMUGGLING_INVISIBLE` is the set with no other job — the tag block, which maps all of
+    ASCII into invisible code points, the bidi overrides, and the zero-width space.
+
+    NFKC is absent for the same reason, and a stronger one: it rewrites the reals symbol to
+    R, a squared sign to 2, fullwidth Latin to ASCII, so a stored `.py` no longer matches the
+    file a patch would be generated against. It can also *expand* — U+FDFA is eighteen
+    characters — which would put a chunk over a budget already applied.
     """
-    cleaned = []
-    removed = 0
-    for character in text:
-        category = unicodedata.category(character)
-        # Cf is the whole format class: zero-width joiners, bidi marks and embeddings, the
-        # soft hyphen, the word joiner, and the U+E0000 tag block used to smuggle invisible
-        # ASCII. Enumerating members instead of taking the class is how the tag range gets
-        # missed, and a character that is invisible but unlisted is strictly better for an
-        # attacker than one that is listed, because it costs no INVISIBLE_TEXT score.
-        if category == "Cf" or character in _EXTRA_INVISIBLE:
-            removed += 1
-            continue
-        # Control characters that are not whitespace carry no text and can hide content in
-        # a renderer. Tab, newline and carriage return are real formatting.
-        if category == "Cc" and character not in "\t\n\r":
-            removed += 1
-            continue
-        cleaned.append(character)
-
-    return "".join(cleaned), removed
+    return "".join(
+        character
+        for character in text
+        if character not in SMUGGLING_INVISIBLE
+        and not (unicodedata.category(character) == "Cc" and character not in "\t\n\r")
+    )
 
 
 def _excerpt(match: str, limit: int = 60) -> str:
