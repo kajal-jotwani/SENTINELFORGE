@@ -10,11 +10,13 @@ import { api } from "./api/client";
 import { Badge } from "./components/primitives";
 import { Ask } from "./screens/Ask";
 import { Ingest } from "./screens/Ingest";
+import { System as SystemScreen } from "./screens/System";
 import type { System } from "./types";
 
 const SCREENS = {
   ingest: { label: "Ingest", render: () => <Ingest /> },
   ask: { label: "Ask", render: () => <Ask /> },
+  system: { label: "System", render: () => <SystemScreen /> },
 } as const;
 
 type ScreenName = keyof typeof SCREENS;

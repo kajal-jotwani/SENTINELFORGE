@@ -403,14 +403,21 @@ class SubprocessBackend:
 
 
 def resolve_interpreter(program: str) -> str:
-    """Map a bare `python` to the interpreter this server runs on.
+    """Resolve an allowlisted program through the environment this server runs in.
 
-    The child's PATH is a fixed allowlist, so a bare `python` resolves to the system
-    interpreter — which has none of the project's dependencies, so "run the tests" reports
-    `ran_failed` with `No module named pytest` and says nothing about the patch. Applied
-    after the allowlist check, on the basename, so it cannot introduce a program the policy
-    would have refused.
+    The child's PATH is a fixed allowlist of system directories, so `python` finds an
+    interpreter with none of the project's dependencies and `pytest` is not found at all —
+    "run the tests" comes back as `No module named pytest`, or exit 127, and says nothing
+    about the patch under review.
+
+    The rewrite preserves the basename, and it runs after the allowlist check, so it cannot
+    reach a program the policy would have refused.
     """
-    if PurePosixPath(program).name in {"python", "python3"}:
+    name = PurePosixPath(program).name
+    if name in {"python", "python3"}:
         return sys.executable
+
+    beside = Path(sys.executable).parent / name
+    if beside.is_file() and os.access(beside, os.X_OK):
+        return str(beside)
     return program
