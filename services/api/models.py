@@ -1,12 +1,18 @@
-"""Request bodies. `extra="forbid"` throughout, matching the MCP tool contract.
+"""Request and response bodies.
 
-A client that sent the wrong field learns so here rather than getting a result that quietly
-ignored half its request.
+Requests are `extra="forbid"`, matching the MCP tool contract: a client that sent the wrong
+field learns so here rather than getting a result that quietly ignored half its request.
+
+Responses are declared rather than left as `dict[str, Any]` because the web client's types
+are generated from the OpenAPI schema, and a schema of `object` generates nothing. They
+restate the tool models rather than importing them — `services/api` may not reach into the
+server — and `tests/test_api_contract.py` compares the two against the live registry, so the
+restatement cannot drift.
 """
 
 import unicodedata
 from pathlib import PurePosixPath
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -60,3 +66,206 @@ class ApproveRequest(Strict):
 class SandboxRequest(Strict):
     command: list[str] = Field(min_length=1, max_length=32)
     patch_id: str | None = Field(default=None, max_length=128)
+
+
+# --- responses ----------------------------------------------------------------------------
+
+
+class Health(BaseModel):
+    status: Literal["ok", "degraded"]
+    mcp_connected: bool
+    tools: list[str]
+    detail: str | None
+    version: str
+
+
+class ToolSummary(BaseModel):
+    name: str
+    description: str
+
+
+class IndexStats(BaseModel):
+    documents: int
+    chunks: int
+    embedded_chunks: int
+    quarantined_documents: int
+
+
+class SandboxStatus(BaseModel):
+    backend: str
+    network: str
+    process_limit_enforced: bool
+    wall_timeout_s: int
+    memory_mb: int
+    max_processes: int
+
+
+class Document(BaseModel):
+    doc_id: str
+    filename: str
+    collection: str
+    media_type: str
+    byte_size: int
+    chunks: int
+    ingested_at: str
+    injection_severity: str
+
+
+class ErrorBody(BaseModel):
+    code: str
+    message: str
+    hint: str
+    retryable: bool
+
+
+class System(BaseModel):
+    """The System screen. Every field below the first two may be missing when the boundary
+    cannot answer — which is the case this screen exists to show."""
+
+    mcp_connected: bool
+    tools: list[ToolSummary]
+    status_error: ErrorBody | None = None
+    version: str | None = None
+    mode: str | None = None
+    provider: str | None = None
+    model: str | None = None
+    data_processing: Literal["local", "external"] | None = None
+    offline: bool | None = None
+    embedding_backend: str | None = None
+    embedding_dimensions: int | None = None
+    index: IndexStats | None = None
+    sandbox: SandboxStatus | None = None
+    capabilities: list[str] = Field(default_factory=list)
+    documents: list[Document] = Field(default_factory=list)
+
+
+class DocumentList(BaseModel):
+    documents: list[Document]
+    totals: IndexStats | None = None
+
+
+class InjectionSummary(BaseModel):
+    severity: str
+    quarantined_chunks: int
+
+
+class Ingested(BaseModel):
+    doc_id: str
+    filename: str
+    collection: str
+    chunks_added: int
+    chunks_deduped: int
+    skipped_unchanged: bool
+    injection: InjectionSummary
+
+
+class Deleted(BaseModel):
+    doc_id: str
+    deleted: bool
+    orphan_chunks_removed: int
+
+
+class Citation(BaseModel):
+    chunk_id: str
+    text: str
+    citation: str
+    filename: str
+    score: float
+    injection_severity: str
+    quarantined: bool
+
+
+class Answer(BaseModel):
+    question: str
+    citations: list[Citation]
+    quarantined_count: int
+    notice: str | None = None
+
+
+class PlanStep(BaseModel):
+    tool: str
+    why: str
+
+
+class Plan(BaseModel):
+    summary: str
+    steps: list[PlanStep]
+
+
+class Evidence(BaseModel):
+    chunk_id: str
+    citation: str
+    text: str
+
+
+class StepRecord(BaseModel):
+    ordinal: int
+    step: str
+    status: str
+    summary: str
+    payload: dict[str, Any]
+    duration_ms: int
+
+
+class TaskReport(BaseModel):
+    task_id: str
+    prompt: str
+    status: str
+    plan: Plan | None = None
+    evidence: list[Evidence] = Field(default_factory=list)
+    quarantined_sources: list[str] = Field(default_factory=list)
+    patch_id: str | None = None
+    unified_diff: str | None = None
+    execution_status: str
+    tests_passed: bool
+    execution_summary: str
+    risk_notes: list[str] = Field(default_factory=list)
+    critique: str
+    steps: list[StepRecord] = Field(default_factory=list)
+    awaiting_approval: bool
+
+
+class Rejected(BaseModel):
+    task_id: str
+    status: Literal["rejected"]
+
+
+class Applied(BaseModel):
+    applied: bool
+    patch_id: str
+    files_written: list[str]
+
+
+class Limits(BaseModel):
+    wall_timeout_s: int
+    cpu_seconds: int
+    memory_mb: int
+    max_processes: int
+    max_output_bytes: int
+
+
+class SandboxRun(BaseModel):
+    status: str
+    exit_code: int | None
+    stdout: str
+    stderr: str
+    duration_ms: int
+    truncated: bool
+    violations: list[str]
+    limits: Limits
+    network: str
+    tests_passed: bool
+
+
+class AuditEvent(BaseModel):
+    event_id: str
+    ts: str
+    request_id: str | None
+    task_id: str | None
+    kind: str
+    severity: str
+    payload: dict[str, Any]
+
+
+class AuditTrail(BaseModel):
+    events: list[AuditEvent]

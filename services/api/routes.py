@@ -10,7 +10,24 @@ from packages.core.config import Settings
 from packages.core.errors import NotFoundError, SentinelError, UnauthorizedError
 
 from .mcp_client import McpClient
-from .models import ApproveRequest, AskRequest, IngestRequest, SandboxRequest, TaskRequest
+from .models import (
+    Answer,
+    Applied,
+    ApproveRequest,
+    AskRequest,
+    AuditTrail,
+    Deleted,
+    DocumentList,
+    Health,
+    Ingested,
+    IngestRequest,
+    Rejected,
+    SandboxRequest,
+    SandboxRun,
+    System,
+    TaskReport,
+    TaskRequest,
+)
 
 # One instance holds reports in memory; the free tier has no persistent disk (§3.1), and a
 # bound is what stops a long-lived process accumulating every report ever produced.
@@ -50,7 +67,7 @@ def build(settings: Settings) -> APIRouter:
     # --- system -------------------------------------------------------------------
 
     @router.get("/health", tags=["system"])
-    async def health(request: Request) -> dict[str, Any]:
+    async def health(request: Request) -> Health:
         """Probes rather than reporting a flag.
 
         A dead child does not notify anyone: the session object is still there, so a health
@@ -59,16 +76,16 @@ def build(settings: Settings) -> APIRouter:
         """
         client = mcp(request)
         alive = await client.probe()
-        return {
-            "status": "ok" if alive else "degraded",
-            "mcp_connected": alive,
-            "tools": [tool.name for tool in client.tools],
-            "detail": None if alive else (client.last_error or "the MCP server did not answer"),
-            "version": request.app.version,
-        }
+        return Health(
+            status="ok" if alive else "degraded",
+            mcp_connected=alive,
+            tools=[tool.name for tool in client.tools],
+            detail=None if alive else (client.last_error or "the MCP server did not answer"),
+            version=request.app.version,
+        )
 
     @router.get("/system", tags=["system"])
-    async def system(request: Request) -> dict[str, Any]:
+    async def system(request: Request) -> System:
         """The System screen. Degrades to the tool list rather than failing outright — this
         is the page you open to find out *why* the rest is broken."""
         client = mcp(request)
@@ -82,46 +99,57 @@ def build(settings: Settings) -> APIRouter:
             # Deliberately not the "error" key: that name is the transport-level envelope,
             # and a 200 carrying it would be a second shape wearing the same label.
             body["status_error"] = exc.mcp_envelope()
-        return body
+        return System.model_validate(body)
 
     @router.get("/audit", tags=["system"])
-    async def audit(request: Request, limit: int = 100, task_id: str | None = None) -> Any:
-        return await mcp(request).call("read_audit", {"limit": min(limit, 500), "task_id": task_id})
+    async def audit(request: Request, limit: int = 100, task_id: str | None = None) -> AuditTrail:
+        found = await mcp(request).call(
+            "read_audit", {"limit": min(limit, 500), "task_id": task_id}
+        )
+        return AuditTrail.model_validate(found)
 
     # --- corpus -------------------------------------------------------------------
 
     @router.post("/ingest", tags=["corpus"], dependencies=guard)
-    async def ingest(request: Request, payload: IngestRequest) -> Any:
-        return await mcp(request).call("ingest_content", payload.model_dump())
+    async def ingest(request: Request, payload: IngestRequest) -> Ingested:
+        return Ingested.model_validate(
+            await mcp(request).call("ingest_content", payload.model_dump())
+        )
 
     @router.get("/documents", tags=["corpus"])
-    async def documents(request: Request) -> dict[str, Any]:
+    async def documents(request: Request) -> DocumentList:
         manifest = await mcp(request).call("system_status", {})
-        return {"documents": manifest.get("documents", []), "totals": manifest.get("index", {})}
+        return DocumentList.model_validate(
+            {"documents": manifest.get("documents", []), "totals": manifest.get("index")}
+        )
 
     @router.delete("/documents/{doc_id}", tags=["corpus"], dependencies=guard)
-    async def delete_document(request: Request, doc_id: str) -> Any:
-        return await mcp(request).call("delete_document", {"doc_id": doc_id})
+    async def delete_document(request: Request, doc_id: str) -> Deleted:
+        return Deleted.model_validate(
+            await mcp(request).call("delete_document", {"doc_id": doc_id})
+        )
 
     # --- ask ----------------------------------------------------------------------
 
     @router.post("/ask", tags=["ask"])
-    async def ask(request: Request, payload: AskRequest) -> dict[str, Any]:
+    async def ask(request: Request, payload: AskRequest) -> Answer:
         found = await mcp(request).call(
             "retrieve_context",
             {"query": payload.question, "k": payload.k, "collection": payload.collection},
         )
-        return {
-            "question": payload.question,
-            "citations": found.get("results", []),
-            "quarantined_count": found.get("quarantined_count", 0),
-            "notice": found.get("notice"),
-        }
+        return Answer.model_validate(
+            {
+                "question": payload.question,
+                "citations": found.get("results", []),
+                "quarantined_count": found.get("quarantined_count", 0),
+                "notice": found.get("notice"),
+            }
+        )
 
     # --- tasks --------------------------------------------------------------------
 
     @router.post("/tasks", tags=["tasks"], dependencies=guard)
-    async def create_task(request: Request, payload: TaskRequest) -> dict[str, Any]:
+    async def create_task(request: Request, payload: TaskRequest) -> TaskReport:
         """The agent runs inside the MCP server; this route is a client of it.
 
         Importing the agent here to run the loop would make the boundary a naming
@@ -138,14 +166,14 @@ def build(settings: Settings) -> APIRouter:
         store[task_id] = report
         while len(store) > MAX_REMEMBERED_TASKS:
             store.popitem(last=False)
-        return report
+        return TaskReport.model_validate(report)
 
     @router.get("/tasks/{task_id}", tags=["tasks"])
-    async def get_task(request: Request, task_id: str) -> dict[str, Any]:
-        return _known_task(request, task_id)
+    async def get_task(request: Request, task_id: str) -> TaskReport:
+        return TaskReport.model_validate(_known_task(request, task_id))
 
     @router.post("/tasks/{task_id}/approve", tags=["tasks"], dependencies=guard)
-    async def approve(request: Request, task_id: str, payload: ApproveRequest) -> Any:
+    async def approve(request: Request, task_id: str, payload: ApproveRequest) -> Applied:
         """Issue a token for this exact diff, then spend it. The human decision is this POST.
 
         Both halves happen here because the token is what carries the decision across the
@@ -165,35 +193,39 @@ def build(settings: Settings) -> APIRouter:
         issued = await client.call(
             "issue_approval", {"task_id": task_id, "patch_id": payload.patch_id}
         )
-        return await client.call(
-            "apply_patch",
-            {
-                "patch_id": payload.patch_id,
-                "approval_token": issued["token"],
-                "task_id": task_id,
-            },
+        return Applied.model_validate(
+            await client.call(
+                "apply_patch",
+                {
+                    "patch_id": payload.patch_id,
+                    "approval_token": issued["token"],
+                    "task_id": task_id,
+                },
+            )
         )
 
     @router.post("/tasks/{task_id}/reject", tags=["tasks"], dependencies=guard)
-    async def reject(request: Request, task_id: str) -> dict[str, str]:
+    async def reject(request: Request, task_id: str) -> Rejected:
         """Forgetting the report is what makes the rejection stick: `approve` will not mint
         a token for a task it cannot find."""
         _known_task(request, task_id)
         del tasks(request)[task_id]
-        return {"task_id": task_id, "status": "rejected"}
+        return Rejected(task_id=task_id, status="rejected")
 
     # --- sandbox ------------------------------------------------------------------
 
     @router.post("/sandbox/run", tags=["sandbox"], dependencies=guard)
-    async def run_sandbox(request: Request, payload: SandboxRequest) -> Any:
+    async def run_sandbox(request: Request, payload: SandboxRequest) -> SandboxRun:
         """Run a command in a disposable copy. The allowlist is the control.
 
         `allow_network` and `approval_token` are deliberately not fields on the request.
         They exist on the tool for the paths that need them, and a client able to set either
         could switch off the isolation this component is scored on.
         """
-        return await mcp(request).call(
-            "run_sandbox", {"command": payload.command, "patch_id": payload.patch_id}
+        return SandboxRun.model_validate(
+            await mcp(request).call(
+                "run_sandbox", {"command": payload.command, "patch_id": payload.patch_id}
+            )
         )
 
     return router

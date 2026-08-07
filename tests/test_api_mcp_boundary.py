@@ -18,7 +18,16 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 API_ROOT = REPO_ROOT / "services" / "api"
 
-FORBIDDEN = ("packages.rag", "packages.sandbox", "packages.agent")
+# `packages.mcp_server` is here too, and it is not obvious why: importing it would not
+# bypass MCP directly, but its tool module imports the domain packages at module scope, so
+# the API process would load retrieval, patching and execution into itself. The boundary
+# would then be a naming convention that this test happened to pass.
+FORBIDDEN = (
+    "packages.rag",
+    "packages.sandbox",
+    "packages.agent",
+    "packages.mcp_server",
+)
 
 
 def imported_modules(source: str) -> set[str]:
