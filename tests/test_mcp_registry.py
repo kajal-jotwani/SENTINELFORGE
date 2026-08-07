@@ -275,3 +275,39 @@ def test_the_registry_module_holds_no_domain_import() -> None:
     text = Path(source).read_text()
     for forbidden in ("packages.rag", "packages.sandbox", "packages.agent"):
         assert forbidden not in text
+
+
+# --- background work a failing tool leaves behind --------------------------------------------
+
+
+async def test_a_tool_that_fails_before_it_starts_leaves_no_task_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`run_task` starts a pump task so progress notifications go out in order, and it used
+    to build the provider *after* that. A ProviderUnavailableError then propagated with the
+    pump already scheduled and no `finally` reached, so it parked on an empty queue for the
+    life of the process, holding the Reporter and the session behind it.
+
+    Measured before the fix: five failed calls, five pending tasks.
+    """
+    from packages.agent import providers
+    from packages.core.config import Settings
+    from packages.core.errors import ProviderUnavailableError, SentinelError
+    from packages.mcp_server import context as context_module
+
+    class NoProvider:
+        settings = Settings(_env_file=None)
+
+    def unavailable(_settings: Any) -> Any:
+        raise ProviderUnavailableError("no provider", hint="set DEFAULT_PROVIDER=deterministic")
+
+    monkeypatch.setattr(context_module, "get_context", NoProvider)
+    monkeypatch.setattr(providers, "build_provider", unavailable)
+
+    before = set(asyncio.all_tasks())
+    with pytest.raises(SentinelError) as excinfo:
+        await invoke("run_task", {"task_id": "t1", "prompt": "hello", "target_files": []})
+    assert excinfo.value.code is ErrorCode.PROVIDER_UNAVAILABLE
+
+    leaked = [task for task in asyncio.all_tasks() - before if not task.done()]
+    assert leaked == [], f"{len(leaked)} task(s) still running after the tool failed"

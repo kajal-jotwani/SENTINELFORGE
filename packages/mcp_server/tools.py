@@ -501,8 +501,9 @@ class RunOutput(Output):
         "Run a command in a hardened, disposable copy of the repository, optionally with a "
         "proposed patch applied. The real repository is never opened for writing, so this "
         "needs no approval. status is one of not_run, ran_failed, ran_passed, timeout, "
-        "killed — only ran_passed means the tests passed. Network is off and a command that "
-        "can execute arbitrary code requires an approval token."
+        "killed; tests_passed additionally requires that the command was a test runner, so "
+        "a successful `ls` is ran_passed and not a passing suite. Network is off and a "
+        "command that can execute arbitrary code requires an approval token."
     ),
     timeout_s=60.0,
     input_model=RunInput,
@@ -742,12 +743,14 @@ async def run_task(payload: RunTaskInput) -> RunTaskOutput:
             if reporter is not None:
                 await reporter.send(record.ordinal + 1, f"{record.step.value}|{record.summary}")
 
+    # Built before the pump starts, not inside the `AgentLoop(...)` call. Built after, a
+    # ProviderUnavailableError propagates with `pumping` already scheduled and no `finally`
+    # reached, so the task parks on `queue.get()` for the life of the process holding the
+    # Reporter and the session behind it. Five misconfigured calls, five leaked tasks.
+    provider = build_provider(get_context().settings)
+
     pumping = asyncio.create_task(pump())
-    loop = AgentLoop(
-        build_provider(get_context().settings),
-        call,
-        persist=lambda _task, record: queue.put_nowait(record),
-    )
+    loop = AgentLoop(provider, call, persist=lambda _task, record: queue.put_nowait(record))
     try:
         report = await loop.run(payload.task_id, payload.prompt, payload.target_files)
     finally:
