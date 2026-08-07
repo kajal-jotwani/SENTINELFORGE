@@ -119,6 +119,18 @@ export function Ask() {
           {answer.notice && (
             <div className="mb-4 rounded-md border border-warn/40 bg-warn/10 p-3 text-sm text-warn">
               {answer.notice}
+              {/* Filenames render as a list rather than inside the sentence. The server used
+                  to interpolate them into the notice, which put a hostile document's own
+                  heading into prose a model reads as instruction. */}
+              {(answer.quarantined_sources ?? []).length > 0 && (
+                <ul className="mt-2 list-disc pl-5 font-mono text-xs">
+                  {(answer.quarantined_sources ?? []).map((source) => (
+                    <li key={source} className="break-all">
+                      {source}
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           )}
           {answer.citations.length === 0 ? (

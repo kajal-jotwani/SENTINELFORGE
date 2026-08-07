@@ -652,6 +652,13 @@
               }
             ],
             "title": "Notice"
+          },
+          "quarantined_sources": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Quarantined Sources"
           }
         },
         "type": "object",

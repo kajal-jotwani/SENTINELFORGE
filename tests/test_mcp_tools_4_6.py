@@ -592,3 +592,30 @@ async def test_a_token_cannot_be_applied_under_a_different_task(ctx: FakeContext
                 "task_id": "mallory",
             },
         )
+
+
+async def test_a_failed_apply_says_so_in_the_audit_trail(ctx: FakeContext, repo: Path) -> None:
+    """The trail's last entry was `patch_proposed`, which reads exactly like a patch nobody
+    ever tried to apply — while the token had been spent on the attempt.
+
+    Driven by the repository moving between propose and apply, which is the real reason
+    validation runs a second time.
+    """
+    diff = _diff("textstats/analyze.py", ORIGINAL, FIXED)
+    proposal = await invoke("propose_patch", {"task": "t", "unified_diff": diff})
+    issued = await invoke("issue_approval", {"task_id": "t1", "patch_id": proposal["patch_id"]})
+
+    (repo / "textstats" / "analyze.py").write_text("something else entirely\n")
+
+    with pytest.raises(SentinelError):
+        await invoke(
+            "apply_patch",
+            {
+                "patch_id": proposal["patch_id"],
+                "approval_token": issued["token"],
+                "task_id": "t1",
+            },
+        )
+
+    audit = await invoke("read_audit", {"limit": 20, "task_id": "t1"})
+    assert "patch_rejected" in {event["kind"] for event in audit["events"]}

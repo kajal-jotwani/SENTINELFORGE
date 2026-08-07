@@ -8,7 +8,7 @@ import json
 from typing import Any
 
 from packages.core.errors import InvalidInputError
-from packages.core.types import Locator, SourceSpan
+from packages.core.types import Locator, SourceSpan, truncated_section
 
 from .base import ParsedUnit, decode_text
 
@@ -66,7 +66,7 @@ def parse(filename: str, data: bytes) -> list[ParsedUnit]:
             text=f"{path}\n{rendered}",
             span=SourceSpan(
                 filename=filename,
-                locator=Locator(kind="section", section=path),
+                locator=Locator(kind="section", section=truncated_section(path)),
             ),
         )
         for path, rendered in collected

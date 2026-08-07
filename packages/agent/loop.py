@@ -199,8 +199,10 @@ class AgentLoop:
                 )
                 for hit in found.get("results", [])
             ]
-            if found.get("notice"):
-                quarantined.append(str(found["notice"]))
+            # The source names, not the notice. `quarantined_sources` is a list of filenames
+            # the UI renders as data; the notice is prose, and interpolating a document-derived
+            # string into it put the quarantined document's own words into the report.
+            quarantined.extend(str(source) for source in found.get("quarantined_sources", []))
             record(
                 Step.RETRIEVE,
                 StepStatus.OK,

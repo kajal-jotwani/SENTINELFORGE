@@ -30,7 +30,7 @@ from packages.core.types import Severity, SourceSpan
 from .chunking import Chunk, chunk_units
 from .embeddings import EmbeddingBackend
 from .hashing import chunk_hash, content_hash, document_id
-from .injection import Verdict, sanitise, scan
+from .injection import Verdict, scan, strip_invisible
 from .parsers import MediaType, media_type_for, parse
 from .store import Store
 
@@ -106,13 +106,21 @@ class RagService:
                 skipped_unchanged=True,
             )
 
-        # Sanitised on the way in, not just on the way to the scanner. `scan` normalised into
-        # a local and threw it away, so the invisible characters it had just identified were
+        # Stripped on the way in, not just on the way to the scanner. `scan` cleaned into a
+        # local and threw it away, so the invisible characters it had just identified were
         # stored, embedded and delivered verbatim: a zero-width or tag-block payload reached
         # the model in full while the user saw innocent prose. Doing it here means the chunk
         # id, the vector, the lexical index and the delivered text all describe one string.
+        #
+        # `strip_invisible`, not `sanitise`: the NFKC half of that is for matching and would
+        # rewrite real content on its way into storage. It only removes, never adds, so the
+        # chunk budget applied above still holds afterwards.
+        #
+        # A document already indexed keeps whatever it was stored with, because the content
+        # hash short-circuits an unchanged re-ingest. The deployment rebuilds from
+        # sample_data at every cold start (§3.1), so there is no long-lived index to migrate.
         chunks = [
-            chunk.model_copy(update={"text": sanitise(chunk.text)[0]})
+            chunk.model_copy(update={"text": strip_invisible(chunk.text)[0]})
             for chunk in chunk_units(parse(filename, data, media_type))
         ]
 

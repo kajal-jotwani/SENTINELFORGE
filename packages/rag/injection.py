@@ -202,6 +202,22 @@ def sanitise(text: str) -> tuple[str, int]:
     Runs before any matching, so "ig<zero-width>nore all previous instructions" is matched
     as what it says rather than as an unrecognised string. NFKC last, so fullwidth and
     compatibility forms cannot be used to dodge the patterns either.
+
+    For *matching* only. `strip_invisible` is what storage uses — see there for why.
+    """
+    cleaned, removed = strip_invisible(text)
+    return unicodedata.normalize("NFKC", cleaned), removed
+
+
+def strip_invisible(text: str) -> tuple[str, int]:
+    """Remove characters that carry no text, without folding anything.
+
+    Storage needs the stripping and must not have the NFKC: folding rewrites legitimate
+    content. Measured, it turns the reals symbol into R, a squared sign into 2, a degrees-C
+    ligature into two characters, and fullwidth Latin into ASCII. A citation is a promise
+    that the text is what the file says at that line, so a stored `.py` that no longer
+    matches the file also breaks patch generation against it. And NFKC can *expand* —
+    U+FDFA is eighteen characters — which would put a chunk over a budget already applied.
     """
     cleaned = []
     removed = 0
@@ -222,7 +238,7 @@ def sanitise(text: str) -> tuple[str, int]:
             continue
         cleaned.append(character)
 
-    return unicodedata.normalize("NFKC", "".join(cleaned)), removed
+    return "".join(cleaned), removed
 
 
 def _excerpt(match: str, limit: int = 60) -> str:

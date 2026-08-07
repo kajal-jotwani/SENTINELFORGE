@@ -238,3 +238,52 @@ def test_a_name_that_merely_mentions_a_limit_is_not_a_credential() -> None:
     """The looser prefix must not turn every constant into a finding."""
     for benign in ("PASSWORD_MIN_LENGTH = 16", "TOKEN_BUCKET_SIZE = 32", "api_key_field = 'name'"):
         assert not scan(benign), f"{benign!r} was flagged"
+
+
+def test_scanning_a_long_line_stays_cheap() -> None:
+    """The prefix that made `GROQ_API_KEY=` match was unanchored, which made the scan
+    quadratic: 16,000 characters took 8.8 seconds against 0.2 milliseconds.
+
+    `redact` runs on sandbox output, so that was remote CPU exhaustion through an
+    unauthenticated route — and it ran *after* the sandbox's own wall clock had been spent,
+    which is the control that would otherwise have bounded it.
+    """
+    import time
+
+    for length in (4_000, 16_000):
+        line = "a" * length + " = x"
+        started = time.perf_counter()
+        redact(line)
+        elapsed = time.perf_counter() - started
+        assert elapsed < 0.5, f"{length} characters took {elapsed:.3f}s"
+
+
+def test_a_line_too_long_to_be_an_assignment_is_not_scanned() -> None:
+    """A minified bundle is not prose. Bounding the work by something other than the
+    attacker's line length is what keeps every pattern here linear."""
+    from packages.sandbox.secrets import MAX_SCANNED_LINE
+
+    assert scan("x" * (MAX_SCANNED_LINE + 1) + "=" + "w" * 40) == []
+    assert scan("api_key=" + "w" * 40) != [], "an ordinary line is still scanned"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "MAX_TOKENS = 40960000000000000",
+        'tokenizer_config = "sentence-transformers/all-MiniLM-L6"',
+        'password_hash_algorithm = "argon2id-and-a-pepper"',
+        "cancellationToken = build_cancellation_token()",
+        'secretariat = "united-nations-office-in-geneva"',
+        "PASSWORD_MIN_LENGTH = 16",
+        "token=secrets.token_urlsafe(32),",
+        "const token = getTokenAtPosition(sourceFile, position);",
+    ],
+)
+def test_ordinary_code_is_not_redacted_as_a_credential(line: str) -> None:
+    """A scanner that eats real output is a usability bug people see in a demo. The unanchored
+    prefix redacted four lines out of five in a `cat` of an ordinary source file — and because
+    the replacement covers the whole match, it took the identifier with it, so the reader
+    could not even tell what had been removed."""
+    assert scan(line) == [], f"false positive on {line!r}"
+    assert redact(line) == line

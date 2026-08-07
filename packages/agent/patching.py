@@ -27,7 +27,7 @@ from pathlib import PurePosixPath
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from packages.core.errors import InvalidInputError
+from packages.core.errors import InvalidInputError, NotFoundError
 
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -69,13 +69,20 @@ def patch_id(diff: str) -> str:
 def _exists(reader: Callable[[str], str], path: str) -> bool:
     """Whether the repository already has this file, asked through the same reader.
 
-    Any exception means "not there": the reader's contract is to raise if it cannot produce
-    the text, and a file this module cannot read is one it must not claim to be creating.
+    Fails *closed*: only a plain "no such file" counts as absent. Treating every exception as
+    absent reopened the hole this guards — a latin-1 `.py` or a `.json` with non-UTF-8 bytes
+    raises `UnicodeDecodeError`, and the file was then silently replaced by a diff showing
+    only additions. A file that exists but cannot be read is still a file that exists, and
+    the honest answer for it is "not new".
     """
     try:
         reader(path)
-    except Exception:
+    except FileNotFoundError:
         return False
+    except NotFoundError:
+        return False
+    except Exception:
+        return True  # unreadable, not absent
     return True
 
 

@@ -317,12 +317,14 @@ async def test_a_quarantined_source_is_surfaced_in_the_report() -> None:
         retrieve_context={
             "results": [],
             "quarantined_count": 2,
-            "notice": "2 chunk(s) were withheld as likely prompt injection: vendor_notice.md",
+            "notice": "2 matching chunk(s) from 1 document(s) were withheld",
+            "quarantined_sources": ["vendor_notice.md"],
         }
     )
     report = await loop.run("t1", PROMPT, ["textstats/analyze.py"])
-    assert report.quarantined_sources
-    assert "withheld" in report.quarantined_sources[0]
+    # The source names, not the notice: interpolating a document-derived string into prose
+    # put the quarantined document's own words into the report.
+    assert report.quarantined_sources == ["vendor_notice.md"]
 
 
 async def test_risk_notes_reach_the_report(tmp_path: Any) -> None:

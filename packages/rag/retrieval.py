@@ -247,32 +247,34 @@ def _guarantee_top_hits(
     query where BM25 ranks one chunk 100x above the rest still loses to two topically
     similar chunks that both retrievers merely agree are plausible.
 
-    Reserving one slot per retriever bounds that. Ordering is otherwise untouched, and at
-    most two results are displaced.
+    Reserving one slot per retriever bounds that.
 
-    Placed at the *end* of the window, which is what "into the returned window" means and is
-    not what this did: prepending put it at rank 1, so a chunk RRF ranked ninth was returned
-    first, ahead of one both retrievers agreed on and with a lower `score` than the result
-    below it. `results` is supposed to be ordered by `score` — a client that re-sorted got a
-    different answer than the server presented, and a document needed to win one retriever's
-    top slot for one query to become the leading citation.
+    Two properties, both of which earlier versions of this broke:
+
+    - **Every retriever's own top choice is in the returned window.** Prepending each one in
+      turn pushed the previous one out; truncating the fused list to make room dropped a
+      top-1 that was *already* in the window and therefore never promoted. Reserving the
+      slots up front is what makes it hold for both retrievers at once.
+    - **The window is ordered by `score`.** `results` is presented that way, so a client that
+      re-sorts must get the same answer the server showed. Prepending returned a chunk RRF
+      ranked ninth at rank 1, above one both retrievers agreed on.
     """
     ordered = list(fused)
     scores = dict(fused)
-    present = {chunk_id for chunk_id, _ in ordered[:k]}
 
-    # Decided against the window that *would* have been returned, then applied once. Applying
-    # them one at a time makes each promotion displace the previous one out of the window.
-    promoted: list[str] = []
-    for ranking in rankings:
-        if ranking and ranking[0] not in present and ranking[0] not in promoted:
-            promoted.append(ranking[0])
-    if not promoted:
+    # Each retriever's top choice, deduplicated, whether or not it is already in the window.
+    # Anything already there costs no slot, because it is filtered out of the filler below.
+    guaranteed = list(dict.fromkeys(ranking[0] for ranking in rankings if ranking))
+    if not guaranteed:
         return ordered
 
-    rest = [entry for entry in ordered if entry[0] not in promoted]
-    keep = max(k - len(promoted), 0)
-    tail = [(chunk_id, scores.get(chunk_id, 0.0)) for chunk_id in promoted]
-    # The last slots of the window. A promoted hit that was outside the window necessarily
-    # scores at or below the k-th, so putting it here also keeps `results` ordered by `score`.
-    return [*rest[:keep], *tail, *rest[keep:]]
+    filler = [chunk_id for chunk_id, _ in ordered if chunk_id not in guaranteed]
+    window = [*filler[: max(k - len(guaranteed), 0)], *guaranteed]
+    window.sort(key=lambda chunk_id: -scores.get(chunk_id, 0.0))
+    window = window[:k]
+
+    chosen = set(window)
+    return [
+        *[(chunk_id, scores.get(chunk_id, 0.0)) for chunk_id in window],
+        *[entry for entry in ordered if entry[0] not in chosen],
+    ]

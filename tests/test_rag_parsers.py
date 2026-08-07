@@ -342,3 +342,19 @@ def test_json_section_locator_is_the_real_path_to_the_value() -> None:
     assert "$.services[0].notes" in sections
     notes = next(u for u in units if u.span.locator.section == "$.services[0].notes")
     assert "n" * 900 in notes.text
+
+
+def test_a_very_long_heading_degrades_the_citation_instead_of_failing_the_ingest() -> None:
+    """A `max_length` on the model looked like the right place and was not: three ordinary
+    nested headings exceed 200 characters of path, and the ingest then failed with a raw
+    pydantic error. Worse, `span_from_row` raised on any *already-indexed* row over the
+    limit, so one long heading failed every subsequent search rather than one citation."""
+    from packages.core.types import SECTION_LIMIT
+
+    heading = "H" * 400
+    units = parse("long.md", f"# {heading}\n\nbody text here\n".encode(), MediaType.MARKDOWN)
+
+    section = units[0].span.locator.section
+    assert section is not None
+    assert len(section) <= SECTION_LIMIT
+    assert section.startswith("HHH")

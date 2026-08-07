@@ -469,3 +469,31 @@ def test_a_document_with_more_chunks_than_sqlite_has_variables_still_ingests(
     many = "".join(f"# S{index}\n\nbody {index}\n\n" for index in range(_SQL_BATCH * 3))
     result = service.ingest("many.md", many.encode(), "docs")
     assert result.chunks_added >= _SQL_BATCH * 3
+
+
+def test_folding_is_for_matching_and_never_reaches_storage(service: RagService) -> None:
+    """`sanitise` is NFKC plus stripping, and only the stripping belongs in storage. Folding
+    rewrites real content — the reals symbol becomes R, a squared sign becomes 2, fullwidth
+    Latin becomes ASCII — and a citation is a promise that the text is what the file says at
+    that line, so a stored `.py` that no longer matches breaks patch generation against it.
+    NFKC can also expand (U+FDFA is eighteen characters), which would put a chunk over a
+    budget that was applied before it ran.
+    """
+    # Composed from code points so the file itself stays plain ASCII: fullwidth REPORT, the
+    # squared-metre sign, double-struck R, and a superscript two.
+    fullwidth = "".join(chr(0xFF21 + ord(c) - ord("A")) for c in "REPORT")
+    squared_metre, reals, superscript_two = "\u33a1", "\u211d", "\u00b2"
+    body = (
+        f'LABEL = "{fullwidth}"\n'
+        f"AREA = 10  # {squared_metre} per unit\n"
+        f'RING = "{reals}"\n'
+        f'SQ = "x{superscript_two}"\n'
+    )
+    service.ingest("wide.py", body.encode(), "repo")
+
+    stored = "\n".join(
+        str(row["text"])
+        for row in _store(service).connection.execute("SELECT text FROM chunks ORDER BY rowid")
+    )
+    for original in (fullwidth, squared_metre, reals, superscript_two):
+        assert original in stored, f"NFKC rewrote {original!r} on its way into the index"

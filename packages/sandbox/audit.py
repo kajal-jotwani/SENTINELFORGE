@@ -38,6 +38,10 @@ class EventKind(StrEnum):
     APPROVAL_REFUSED = "approval_refused"
     PATCH_PROPOSED = "patch_proposed"
     PATCH_APPLIED = "patch_applied"
+    # An apply that got past consent and then failed. Without it the trail's last entry was
+    # `patch_proposed`, which reads identically to a patch nobody ever tried to apply — while
+    # the token was spent and, before the write became atomic, the repository had changed.
+    PATCH_REJECTED = "patch_rejected"
     SECRET_DETECTED = "secret_detected"  # noqa: S105 — an event name, not a credential
 
 

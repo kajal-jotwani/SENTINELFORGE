@@ -16,6 +16,7 @@ import sqlite3
 import uuid
 from contextlib import ExitStack
 from pathlib import Path
+from typing import IO
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -28,7 +29,7 @@ from .backends.subprocess_backend import ExecutionStatus, SandboxResult, Subproc
 from .policy import Limits, RiskClass, check_writable, classify
 from .secrets import redact
 from .secrets import scan as scan_secrets
-from .workspace import Workspace, write_regular_file
+from .workspace import Workspace, open_regular_file, truncate_and_write
 
 
 class Proposal(BaseModel):
@@ -74,6 +75,12 @@ class SandboxService:
         from packages.agent.patching import validate
 
         validated = validate(unified_diff, self._read_repo_file)
+        # Also checked here, not only at apply. `apply` is where it has to hold, but a
+        # proposal for a path the write policy will refuse would otherwise be shown to a
+        # human, approved, and rejected afterwards — asking for consent for something that
+        # was never going to happen.
+        for path in validated.files:
+            check_writable(path)
         risks = self._risk_notes(unified_diff, validated.touched_files)
 
         proposal = Proposal(
@@ -234,27 +241,21 @@ class SandboxService:
             raise
 
         with consent:
-            validated = validate(proposal.unified_diff, self._read_repo_file)
-
-            # Every target resolved and checked before any of them is written. Two reasons,
-            # and the first one was a real hole: `Workspace.write` applies `check_writable`
-            # and this path did not, so the policy was enforced on the disposable copy and
-            # absent on the repository it exists to protect — `conftest.py` is on the
-            # protected list, and a `conftest.py` written here is imported by the next
-            # `pytest` run on the host. Second, `patching.render` is all-or-nothing and this
-            # loop was not: a target that raised halfway left the earlier files on disk with
-            # the token already spent.
-            for path in validated.files:
-                check_writable(path)
-                self._resolve_repo_path(path)  # containment, before anything is opened
-
-            for path, content in validated.files.items():
-                # The *unresolved* path, so O_NOFOLLOW can see a symlink. `_resolve_repo_path`
-                # returns where a link points, and writing there rewrote whatever it aimed at
-                # while the audit event named the link.
-                target = self.repo_root / path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                write_regular_file(target, content, named=path, inside="repository")
+            try:
+                validated = validate(proposal.unified_diff, self._read_repo_file)
+                self._write_all(validated.files)
+            except Exception as exc:
+                # Every outcome is recorded, not only the happy one. A failure used to leave
+                # a spent token, possibly a half-written repository, and an audit trail whose
+                # last entry said `patch_proposed` — indistinguishable from a patch nobody
+                # ever tried to apply.
+                self.audit.record(
+                    EventKind.PATCH_REJECTED,
+                    {"patch_id": patch_id, "reason": str(exc), "error": type(exc).__name__},
+                    task_id=task_id,
+                    severity=Severity.HIGH,
+                )
+                raise
 
             self.audit.record(
                 EventKind.PATCH_APPLIED,
@@ -263,6 +264,39 @@ class SandboxService:
                 severity=Severity.MEDIUM,
             )
             return sorted(validated.files)
+
+    def _write_all(self, files: dict[str, str]) -> None:
+        """Write every file, or none of them.
+
+        `patching.render` is all-or-nothing and this was not: a target that raised halfway
+        through left the earlier files on disk with the token already spent. Opening every
+        descriptor first moves each failure that can happen — the policy check, containment,
+        a symlink, a directory in the way, a name the filesystem rejects — in front of the
+        first byte written.
+
+        `check_writable` is the other half, and its absence here was the real hole:
+        `Workspace.write` applied it and this path did not, so the policy was enforced on the
+        disposable copy and gone on the repository it exists to protect. `conftest.py` is on
+        the protected list, and one written here is imported by the next `pytest` on the host.
+        """
+        handles: list[tuple[IO[str], str]] = []
+        try:
+            for path, content in files.items():
+                check_writable(path)
+                self._resolve_repo_path(path)  # containment, before anything is opened
+                # The *unresolved* path, so O_NOFOLLOW can see a symlink: `_resolve_repo_path`
+                # returns where a link points, and writing there rewrote whatever it aimed at
+                # while the audit event named the link.
+                target = self.repo_root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                handle = open_regular_file(target, named=path, inside="repository")
+                handles.append((handle, content))
+
+            for handle, content in handles:
+                truncate_and_write(handle, content)
+        finally:
+            for handle, _ in handles:
+                handle.close()
 
     # --- repository access ---------------------------------------------------------
 

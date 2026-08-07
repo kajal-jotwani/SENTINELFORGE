@@ -22,7 +22,7 @@ import shutil
 import uuid
 from pathlib import Path
 from types import TracebackType
-from typing import Self
+from typing import IO, Self
 
 from packages.core.errors import PolicyViolationError
 
@@ -62,18 +62,23 @@ def _copy_regular_files_only(
     shutil.copy2(source, destination, follow_symlinks=False)
 
 
-def write_regular_file(target: Path, content: str, *, named: str, inside: str) -> None:
-    """Write a file, refusing to write *through* a symlink.
+def open_regular_file(target: Path, *, named: str, inside: str) -> IO[str]:
+    """Open a file for writing, refusing to write *through* a symlink.
 
     `O_NOFOLLOW` is what closes the window between a containment check and the open: a
     symlink planted in between is refused by the kernel rather than by a check that has
     already run. It has to be given the unresolved path — `resolve()` returns where the link
     points, so opening that would follow it and O_NOFOLLOW would never see one.
 
+    Returns the handle rather than writing, so a caller applying several files can get all of
+    its failures out of the way before the first byte lands. **No `O_TRUNC`** for that reason:
+    truncation happens at open, so opening the whole set first would still have emptied every
+    earlier file when a later open failed. `truncate_and_write` does it at write time.
+
     Shared by the workspace and by the real-repository write, because the two had drifted:
     the copy refused this and the repository did not, which is the wrong way round.
     """
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
     try:
         descriptor = os.open(target, flags, 0o600)
     except OSError as exc:
@@ -86,9 +91,18 @@ def write_regular_file(target: Path, content: str, *, named: str, inside: str) -
                 detail=str(exc),
             ) from exc
         raise
+    return os.fdopen(descriptor, "w", encoding="utf-8")
 
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(content)
+
+def truncate_and_write(handle: IO[str], content: str) -> None:
+    """Replace a file's contents through an already-open handle."""
+    handle.truncate(0)
+    handle.write(content)
+
+
+def write_regular_file(target: Path, content: str, *, named: str, inside: str) -> None:
+    with open_regular_file(target, named=named, inside=inside) as handle:
+        truncate_and_write(handle, content)
 
 
 class Workspace:

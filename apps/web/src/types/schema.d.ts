@@ -288,6 +288,8 @@ export interface components {
             quarantined_count: number;
             /** Notice */
             notice: string | null;
+            /** Quarantined Sources */
+            quarantined_sources?: string[];
         };
         /** Applied */
         Applied: {

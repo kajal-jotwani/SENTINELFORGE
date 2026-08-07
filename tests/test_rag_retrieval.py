@@ -446,6 +446,17 @@ def test_a_promoted_hit_lands_in_the_window_rather_than_at_the_top() -> None:
     fused = [(f"c{index}", 0.05 - index * 0.001) for index in range(6)]
     promoted = _guarantee_top_hits(fused, [["dense_only"], ["lexical_only"]], k=6)
 
+    # And the case that broke the first two attempts: one retriever's top-1 is *inside* the
+    # window already, so it is never promoted — and truncating the fused list to make room
+    # for the other one dropped it, defeating the whole point of the function.
+    both = _guarantee_top_hits(
+        [("a", 0.9), ("b", 0.8), ("c", 0.7), ("d", 0.6)], [["c"], ["z"]], k=3
+    )
+    assert [chunk_id for chunk_id, _ in both][:3] == ["a", "c", "z"]
+    assert [score for _, score in both[:3]] == sorted(
+        (score for _, score in both[:3]), reverse=True
+    )
+
     identifiers = [chunk_id for chunk_id, _ in promoted]
     assert identifiers[:4] == ["c0", "c1", "c2", "c3"], "the agreed-on hits were displaced"
     assert identifiers[4:6] == ["dense_only", "lexical_only"], "both promotions must fit"

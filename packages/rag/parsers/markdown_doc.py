@@ -6,7 +6,7 @@ splitting on it would attribute code to a section that does not exist.
 
 import re
 
-from packages.core.types import Locator, SourceSpan
+from packages.core.types import Locator, SourceSpan, truncated_section
 
 from .base import ParsedUnit, decode_text, split_lines
 
@@ -37,7 +37,7 @@ def parse(filename: str, data: bytes) -> list[ParsedUnit]:
                     text=text,
                     span=SourceSpan(
                         filename=filename,
-                        locator=Locator(kind="section", section=current_path),
+                        locator=Locator(kind="section", section=truncated_section(current_path)),
                     ),
                 )
             )

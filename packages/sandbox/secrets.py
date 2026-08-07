@@ -51,25 +51,43 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # An assignment whose name says secret and whose value is long enough to be one. This is
     # the catch-all that survives a vendor nobody has heard of yet.
     #
-    # `\w*` rather than `\b` in front, and it is the difference between working and not:
-    # `\b` requires a non-word character before the keyword, and the commonest spelling of
-    # all — `GROQ_API_KEY=` — has an underscore there. Measured: `api_key=…` was caught and
-    # `GROQ_API_KEY=…`, `MY_API_KEY=…`, `DB_PASSWORD=…` were not, so the backstop for the
-    # hardcoded-credential disqualifier did not fire on the one shape a real key arrives in.
+    # The prefix and suffix are *bounded and delimited*, which matters twice over. `\b` in
+    # front missed the commonest spelling of all — `\b` needs a non-word character before the
+    # keyword and `GROQ_API_KEY=` has an underscore — so `api_key=` was caught and
+    # `GROQ_API_KEY=`, `MY_API_KEY=`, `DB_PASSWORD=` were not, which is the whole shape a real
+    # key arrives in. But replacing it with an unanchored `\w*` made the scan quadratic: the
+    # engine retries the alternation from every start position, and a 16,000-character line
+    # took 8.8 seconds against 0.2 milliseconds. `redact` runs on sandbox output, so that was
+    # a remote CPU exhaustion reachable from an unauthenticated route, after the sandbox's own
+    # timeout had already been spent. The lookbehind and the mandatory separator between the
+    # prefix and the keyword remove the ambiguity that caused it, and they are also what keeps
+    # `tokenizer_config`, `cancellationToken` and `MAX_TOKENS` from being redacted as secrets.
     (
         "credential assignment",
         re.compile(
-            r"(?i)\w*(?:api[_-]?key|secret|token|password|passwd|credential)\w*"
-            r"\s*[:=]\s*[\"']?([A-Za-z0-9_\-./+]{16,})[\"']?"
+            r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9]{1,24}[_-])?"
+            r"(?:api[_-]?key|secret|token|password|passwd|credential)"
+            r"(?:[_-][A-Za-z0-9]{1,24})?"
+            # The trailing lookahead forbids a value character *and* an open paren, so
+            # `token=secrets.token_urlsafe(32)` cannot match by shortening the value: a call
+            # is code, not a credential.
+            r"\s*[:=]\s*[\"']?([A-Za-z0-9_\-./+]{16,})[\"']?(?![A-Za-z0-9_\-./+(])"
         ),
     ),
 )
+
+# Beyond this, a line is not prose and not an assignment — it is a minified bundle or a
+# base64 blob. Scanning it costs more than it can find, and every pattern here is linear only
+# because nothing forces it to backtrack across a line this long.
+MAX_SCANNED_LINE = 4_096
 
 
 def scan(text: str) -> list[Finding]:
     """Every key-shaped string in `text`, with the line it appeared on."""
     findings: list[Finding] = []
     for number, line in enumerate(text.splitlines(), start=1):
+        if len(line) > MAX_SCANNED_LINE:
+            continue
         for label, pattern in _PATTERNS:
             for match in pattern.finditer(line):
                 value = match.group(0)
@@ -88,10 +106,20 @@ def redact(text: str) -> str:
 
     Removing it silently would leave a reader wondering whether the tool was working;
     naming the shape tells them what happened without reprinting the secret.
+
+    Line by line, and lines past `MAX_SCANNED_LINE` are passed through. This runs on sandbox
+    output — up to `max_output_bytes` of whatever a hostile program chose to print — so the
+    work it does has to be bounded by something other than the attacker's line length.
     """
+    return "\n".join(
+        line if len(line) > MAX_SCANNED_LINE else _redact_line(line) for line in text.split("\n")
+    )
+
+
+def _redact_line(line: str) -> str:
     for label, pattern in _PATTERNS:
-        text = pattern.sub(REDACTION.format(label=label), text)
-    return text
+        line = pattern.sub(REDACTION.format(label=label), line)
+    return line
 
 
 def _mask(value: str) -> str:
