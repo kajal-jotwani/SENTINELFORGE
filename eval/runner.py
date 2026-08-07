@@ -111,8 +111,12 @@ def meets_floor(scores: dict[str, float], floor: dict[str, float]) -> bool:
     Both output modes call this. When `--json` decided its own exit code it returned 0
     unconditionally, so the machine-readable mode — the one CI would use — was the only one
     that never failed on a regression.
+
+    Driven from `floor` rather than from `scores`, so a metric named in `questions.yaml` that
+    nothing computes is a failure rather than a line nobody notices is missing. A floor is a
+    committed promise; a typo in one should not quietly stop being enforced.
     """
-    return all(value >= float(floor.get(metric, 0.0)) for metric, value in scores.items())
+    return all(scores.get(metric, -1.0) >= float(minimum) for metric, minimum in floor.items())
 
 
 def report(outcomes: list[Outcome], scores: dict[str, float], floor: dict[str, float]) -> bool:

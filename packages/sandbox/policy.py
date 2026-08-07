@@ -17,6 +17,7 @@ Two rules that are not negotiable and are asserted by tests:
 
 from dataclasses import dataclass
 from enum import StrEnum
+from itertools import takewhile
 from pathlib import PurePosixPath
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -38,6 +39,12 @@ ALLOWED_MODULES = frozenset({"pytest", "unittest"})
 # code together, so `ls` returning 0 is a successful command rather than a passing suite.
 TEST_RUNNER_MODULES = frozenset({"pytest", "unittest"})
 
+# Modes that print something and exit without collecting a test. `pytest --version` exits 0,
+# so counting it as a test run puts a green "tests passed" on a command that ran none.
+NON_EXECUTING_TEST_FLAGS = frozenset(
+    {"--version", "-V", "--help", "-h", "--collect-only", "--co", "--fixtures", "--markers"}
+)
+
 # Each of these stops CPython importing `sitecustomize`, which is where the socket block
 # lives. `-I` implies `-E` and `-s`; `-S` skips `site` entirely. Denied rather than escalated:
 # a run with the network control silently absent is not something to ask a human to approve.
@@ -47,6 +54,12 @@ NETBLOCK_DEFEATING_FLAGS = "IES"
 # ordinary. Anything not here fails closed, which is the right default for a list nobody will
 # remember to update.
 INERT_INTERPRETER_FLAGS = "buOqvW"
+
+# Inert, but takes a value. `-W` is the only one, and missing that is not a small parsing
+# nicety: the parser reads `ignore` in `-W ignore` as a script path and stops there, so every
+# option after it disappears. Measured — `python -W ignore -S -c '<source>'` classified SAFE,
+# ran arbitrary code, and `sitecustomize` never loaded, so the socket block was absent too.
+VALUE_TAKING_INTERPRETER_FLAGS = "W"
 
 # `ls` and `cat` exist to make a failed run diagnosable from inside the workspace. Given a
 # host path they are a file-read primitive instead — `/proc/<parent>/environ` is where the
@@ -142,9 +155,13 @@ def _parse_interpreter(argv: list[str]) -> _Interpreter:
     that was checking for the token `-m`.
 
     CPython clusters short options, and `-c`/`-m` end the option string and take everything
-    after them as their argument, joined (`-mpytest`) or separate (`-m pytest`).
+    after them as their argument, joined (`-mpytest`) or separate (`-m pytest`). `-W` takes a
+    value the same two ways without ending anything, so its value has to be stepped over
+    rather than mistaken for the script.
     """
-    for index, word in enumerate(argv[1:], start=1):
+    index = 1
+    while index < len(argv):
+        word = argv[index]
         if word == "--" or not word.startswith("-"):
             break  # a script path; the containment check covers it
         if word.startswith("--"):
@@ -154,16 +171,22 @@ def _parse_interpreter(argv: list[str]) -> _Interpreter:
         if set(letters) & set(NETBLOCK_DEFEATING_FLAGS):
             return _Interpreter(defeats_netblock=True)
 
+        takes_next_word = False
         for position, letter in enumerate(letters):
+            rest = letters[position + 1 :]
             if letter == "c":
                 return _Interpreter(inline_source=True)
             if letter == "m":
-                joined = letters[position + 1 :]
                 return _Interpreter(
-                    module=joined or (argv[index + 1] if index + 1 < len(argv) else "")
+                    module=rest or (argv[index + 1] if index + 1 < len(argv) else "")
                 )
+            if letter in VALUE_TAKING_INTERPRETER_FLAGS:
+                takes_next_word = not rest  # `-W ignore` consumes a word, `-Wignore` does not
+                break
             if letter not in INERT_INTERPRETER_FLAGS:
                 return _Interpreter(unknown_flag=True)
+
+        index += 2 if takes_next_word else 1
 
     return _Interpreter()
 
@@ -191,35 +214,65 @@ def _classify_interpreter(argv: list[str]) -> RiskClass:
 
 
 def runs_tests(argv: list[str]) -> bool:
-    """Whether this command invokes a test runner at all.
+    """Whether this command actually collects and runs tests.
 
     `tests_passed` needs both this and a zero exit code. Without it the field means "the
     command succeeded", so `run_sandbox(["ls"])` reports a passing suite for a command that
-    ran no tests — which is the fabricated result the brief disqualifies on, produced by the
-    system itself rather than by a model claiming one.
+    ran no tests — the fabricated result the brief disqualifies on, produced by the system
+    itself rather than by a model claiming one.
+
+    "Invokes a test runner" is not the same question, and both looser readings of it are
+    wrong in a way that shows up as a green badge: `pytest --version` prints and exits 0, and
+    `node app.js --test` passes `--test` to the script as argv rather than starting node's
+    runner.
     """
     if not argv:
         return False
 
     program = PurePosixPath(argv[0]).name
+    arguments = argv[1:]
+
     if program == "pytest":
-        return True
+        return not _prints_and_exits(arguments)
     if program.startswith("python"):
-        return _parse_interpreter(argv).module in TEST_RUNNER_MODULES
+        module = _parse_interpreter(argv).module
+        return module in TEST_RUNNER_MODULES and not _prints_and_exits(arguments)
     if program == "node":
-        return "--test" in argv[1:]
+        # Positional: node stops reading its own options at the first non-option word, and
+        # everything after that belongs to the script.
+        return any(_flag_name(word) == "--test" for word in takewhile(_is_option, arguments))
     return False
+
+
+def _is_option(word: str) -> bool:
+    return word.startswith("-")
+
+
+def _flag_name(word: str) -> str:
+    """`--rootdir=/etc` and `--rootdir /etc` name the same option."""
+    return word.split("=", 1)[0]
+
+
+def _prints_and_exits(arguments: list[str]) -> bool:
+    return any(_flag_name(argument) in NON_EXECUTING_TEST_FLAGS for argument in arguments)
 
 
 def _escapes_workspace(argument: str) -> bool:
     """A path argument that could name something outside the workspace.
 
-    Options are left alone; the child's cwd is the workspace, so a relative path with no
-    `..` cannot leave it. Symlinks planted inside are handled at copy time — `Workspace`
-    unlinks every symlink after the copy rather than following it.
+    The child's cwd is the workspace, so a relative path with no `..` cannot leave it.
+    Symlinks planted inside are handled at copy time — `Workspace` unlinks every symlink
+    after the copy rather than following it.
+
+    An option is not itself a path, but `--rootdir=/etc` carries one, and a check that stops
+    at the leading dash reads the same thing as safe that it rejects when written
+    `--rootdir /etc`. A value joined to a short option (`-c/etc/x`) is not parsed: telling it
+    apart from `-qx` needs each tool's own option table, and no allowlisted command executes
+    a path handed to it that way.
     """
     if argument.startswith("-"):
-        return False
+        _, separator, value = argument.partition("=")
+        return bool(separator) and _escapes_workspace(value)
     path = PurePosixPath(argument)
     return path.is_absolute() or ".." in path.parts
 
@@ -244,16 +297,19 @@ def check_command(argv: list[str]) -> RiskClass:
             hint=f"allowed commands are {', '.join(sorted(ALLOWED_COMMANDS))}",
         )
 
-    escaping = [argument for argument in argv[1:] if _escapes_workspace(argument)]
-    if escaping:
+    # Flags first, because `classify` checks them first: a command with both a bad flag and
+    # a bad path was being told about the path, which is not the rule that stopped it.
+    if attempted.startswith("python") and _parse_interpreter(argv).defeats_netblock:
         raise PolicyViolationError(
-            f"{attempted} may only reach paths inside the workspace, not {escaping[0]!r}",
-            hint="pass a path relative to the repository root, with no '..'",
+            f"{attempted} may not be run with "
+            f"{', '.join('-' + flag for flag in NETBLOCK_DEFEATING_FLAGS)}",
+            hint="those flags stop CPython loading the sandbox's socket block; drop them",
         )
 
+    escaping = [argument for argument in argv[1:] if _escapes_workspace(argument)]
     raise PolicyViolationError(
-        f"{attempted} may not be run with {', '.join('-' + f for f in NETBLOCK_DEFEATING_FLAGS)}",
-        hint="those flags stop CPython loading the sandbox's socket block; drop them",
+        f"{attempted} may only reach paths inside the workspace, not {escaping[0]!r}",
+        hint="pass a path relative to the repository root, with no '..'",
     )
 
 

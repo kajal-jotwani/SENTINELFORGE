@@ -131,6 +131,40 @@ def test_clustered_short_options_do_not_slip_past_the_gate(argv: list[str]) -> N
     assert classify(argv) is not RiskClass.SAFE
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["python", "-W", "ignore", "-c", "import os"],
+        ["python", "-W", "ignore", "-S", "-c", "import socket"],
+        ["python", "-W", "ignore", "-I", "-c", "import os"],
+        ["python", "-W", "ignore", "-m", "timeit", "-s", "import os"],
+        ["python", "-W", "error::UserWarning", "-c", "import os"],
+        ["python", "-b", "-W", "ignore", "-c", "import os"],
+        # CPython eats `-W`'s value even when it looks like an option, so the *second* `-c`
+        # here is the real one — verified against the interpreter, which prints from it.
+        ["python", "-W", "-c", "-c", "print(1)"],
+        ["python", "-W", "ignore", "-W", "error", "-c", "import os"],
+        ["python", "-Wignore", "-Wall", "-c", "import os"],
+    ],
+)
+def test_an_option_that_takes_a_value_does_not_hide_what_follows_it(argv: list[str]) -> None:
+    """`-W` is inert but takes a value, and every other letter on the inert list takes none.
+
+    Read as valueless, the parser sees `ignore` as a script path and stops there — so `-c`,
+    `-m` and `-S` after it were invisible to both this gate and `runs_tests`. Measured:
+    `python -W ignore -S -c '<source>'` classified SAFE, ran arbitrary code, and opened a
+    socket, because skipping `site` meant the block in `sitecustomize` never loaded.
+    """
+    assert classify(argv) is not RiskClass.SAFE
+
+
+def test_the_value_of_that_option_is_still_a_value_and_not_a_reason_to_refuse() -> None:
+    """The other direction: stepping over `-W`'s value must not swallow a legitimate run."""
+    assert classify(["python", "-W", "ignore", "-m", "pytest", "-q"]) is RiskClass.SAFE
+    assert classify(["python", "-Wignore", "-m", "pytest"]) is RiskClass.SAFE, "joined too"
+    assert runs_tests(["python", "-W", "ignore", "-m", "pytest", "-q"]) is True
+
+
 @pytest.mark.parametrize("flag", ["-I", "-E", "-S", "-IE", "-Sq"])
 def test_flags_that_disable_the_socket_block_are_refused_outright(flag: str) -> None:
     """Denied, not escalated. `sitecustomize` is where the network control lives, and a run
@@ -151,6 +185,10 @@ def test_an_unrecognised_interpreter_flag_fails_closed() -> None:
         ["python", "/etc/passwd"],
         ["python", "-m", "pytest", "../outside"],
         ["pytest", "--rootdir", "/etc"],
+        # The same path, spelled the way the tool's own docs spell it. Skipping anything
+        # that starts with a dash accepted this and rejected the line above it.
+        ["pytest", "--rootdir=/etc"],
+        ["pytest", "--basetemp=../outside"],
     ],
 )
 def test_no_command_may_name_a_path_outside_the_workspace(argv: list[str]) -> None:
@@ -186,6 +224,15 @@ def test_the_module_the_workflow_needs_is_still_free() -> None:
         (["python", "-m", "timeit"], False),
         (["node", "build.js"], False),
         ([], False),
+        # Prints and exits. Exit code 0, no test collected — the shape a green badge should
+        # not be rendered from.
+        (["pytest", "--version"], False),
+        (["pytest", "--help"], False),
+        (["pytest", "--collect-only"], False),
+        (["python", "-m", "pytest", "-V"], False),
+        # `node` stops reading its own options at the first non-option word, so this passes
+        # `--test` to the script as argv and never starts node's runner.
+        (["node", "app.js", "--test"], False),
     ],
 )
 def test_only_a_test_runner_can_produce_a_test_result(argv: list[str], expected: bool) -> None:

@@ -360,6 +360,14 @@ class SubprocessBackend:
             with contextlib.suppress(TimeoutError, ProcessLookupError):
                 async with asyncio.timeout(2):
                     await process.wait()
+            # Reaping the child does not close the pipe transport; that happens when the
+            # Process is garbage collected, which may be after the loop it belongs to has
+            # gone — surfacing as an unraisable "Event loop is closed". `getattr` because
+            # this is the one part of asyncio's subprocess API with no public spelling, and
+            # a missing attribute should be a no-op rather than a crash in a `finally`.
+            transport = getattr(process, "_transport", None)
+            if transport is not None:
+                transport.close()
 
         duration_ms = int((asyncio.get_running_loop().time() - started) * 1000)
         truncated = out_truncated or err_truncated

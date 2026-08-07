@@ -92,7 +92,12 @@ async def test_a_stream_opened_after_the_run_finished_still_terminates() -> None
     run.record(tasks.Step(ordinal=1, total=7, step="analyse", summary=""))
     run.finish("done", report={"execution_status": "ran_passed"})
 
-    delivered = [event async for event in tasks.events(run)]
+    async def drain() -> list[dict[str, str]]:
+        return [event async for event in tasks.events(run)]
+
+    # The bug this guards against is a hang, so the timeout is the assertion. Without it the
+    # regression is a job that runs until CI kills it, with no failing test to point at.
+    delivered = await asyncio.wait_for(drain(), timeout=5)
     assert [event["event"] for event in delivered] == ["step", "report"]
 
 

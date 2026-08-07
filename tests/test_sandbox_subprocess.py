@@ -397,12 +397,17 @@ async def test_the_original_repository_is_never_modified(
     assert before == after
 
 
-def _settled_live_processes(baseline: int, tolerance: int, timeout_s: float = 15.0) -> int:
+def _settled_live_processes(baseline: int, tolerance: int, timeout_s: float = 60.0) -> int:
     """Poll until the host process count settles back near the baseline.
 
     A single sample after a fixed sleep measures whatever else the suite happens to be
     running at that instant. Polling measures the property we actually care about: that the
     count *returns*. An uncontained fork bomb leaves ten thousand and never comes back.
+
+    The deadline is generous on purpose. It is not the control being measured — `killpg` is
+    — and a tighter one turns "the host was busy reaping" into a red build. Observed failing
+    at 15 s at the tail of the full suite and passing on its own; the distinction that test
+    was drawing was between a loaded machine and an empty one.
     """
     deadline = time.monotonic() + timeout_s
     count = _live_processes()
