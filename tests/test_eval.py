@@ -9,6 +9,8 @@ all look like a passing eval.
 The scored run itself is `make eval`, because it needs the embedding weights.
 """
 
+import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -89,6 +91,60 @@ def test_a_score_below_the_floor_fails_the_build(capsys: pytest.CaptureFixture[s
     ]
     assert report(outcomes, summarise(outcomes), FLOOR) is False
     assert "BELOW" in capsys.readouterr().out
+
+
+def test_the_json_mode_fails_the_build_on_a_regression(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`--json` is the mode CI runs, and it used to `return 0` without consulting the floor:
+    a retrieval regression printed its own zeroes and the step went green.
+
+    Driven through `main` rather than through the arithmetic, because the exit code is what
+    was wrong — `summarise` was right all along.
+    """
+    from eval import runner
+
+    def missing_everything(_retriever: Any, questions: list[dict[str, Any]]) -> list[Outcome]:
+        return [
+            Outcome(id=e["id"], question=e["question"], expected=["nowhere.md"], retrieved=[])
+            for e in questions
+        ]
+
+    monkeypatch.setattr(runner, "build_index", lambda _database: None)
+    monkeypatch.setattr(runner, "evaluate", missing_everything)
+    monkeypatch.setattr(sys, "argv", ["runner", "--json"])
+
+    assert runner.main() == 1, "--json reported a zero-recall run as a passing build"
+
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["passed"] is False
+    assert printed["recall_at_1"] == 0.0
+    assert printed["floor"] == FLOOR, "the number it was judged against belongs in the output"
+
+
+def test_the_json_mode_still_succeeds_on_a_good_run(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The other half: a gate that always fails is no more useful than one that never does."""
+    from eval import runner
+
+    def perfect(_retriever: Any, questions: list[dict[str, Any]]) -> list[Outcome]:
+        return [
+            Outcome(
+                id=e["id"],
+                question=e["question"],
+                expected=[str(e["expect_any_of"][0])],
+                retrieved=[str(e["expect_any_of"][0])],
+            )
+            for e in questions
+        ]
+
+    monkeypatch.setattr(runner, "build_index", lambda _database: None)
+    monkeypatch.setattr(runner, "evaluate", perfect)
+    monkeypatch.setattr(sys, "argv", ["runner", "--json"])
+
+    assert runner.main() == 0
+    assert json.loads(capsys.readouterr().out)["passed"] is True
 
 
 def test_a_perfect_score_passes(capsys: pytest.CaptureFixture[str]) -> None:

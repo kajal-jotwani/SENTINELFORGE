@@ -158,7 +158,12 @@ async def events(run: Run) -> AsyncIterator[dict[str, str]]:
         for seen in list(run.steps):
             yield _event("step", seen.__dict__)
 
-        while not run.finished:
+        # Both conditions, and neither alone is enough. `while not run.finished` discards
+        # everything still queued when the run ends — measured against a real server as 14
+        # steps recorded and one frame delivered. Draining to the sentinel alone deadlocks a
+        # stream opened *after* the run finished, because the sentinel went to the watchers
+        # that existed at the time and this one did not.
+        while not (run.finished and queue.empty()):
             incoming = await queue.get()
             if incoming is None:
                 break

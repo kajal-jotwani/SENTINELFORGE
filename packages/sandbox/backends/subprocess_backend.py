@@ -49,7 +49,7 @@ from pathlib import Path, PurePosixPath
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..policy import Limits, RiskClass, check_command
+from ..policy import Limits, RiskClass, check_command, runs_tests
 
 NETBLOCK_PATH = str(Path(__file__).resolve().parent.parent / "netblock")
 
@@ -84,8 +84,13 @@ class SandboxResult(BaseModel):
 
     @property
     def tests_passed(self) -> bool:
-        """The only place a pass may be claimed from."""
-        return self.status is ExecutionStatus.RAN_PASSED
+        """The only place a pass may be claimed from, and it needs both halves.
+
+        `RAN_PASSED` alone means the command exited 0, which for `ls` is true and says
+        nothing about any test. Reporting that as `tests_passed` would be the system
+        fabricating a test result on its own, without a model involved.
+        """
+        return self.status is ExecutionStatus.RAN_PASSED and runs_tests(self.command)
 
 
 def _preexec(limits: Limits, drop_to: tuple[int, int] | None) -> None:
@@ -355,6 +360,14 @@ class SubprocessBackend:
             with contextlib.suppress(TimeoutError, ProcessLookupError):
                 async with asyncio.timeout(2):
                     await process.wait()
+            # Reaping the child does not close the pipe transport; that happens when the
+            # Process is garbage collected, which may be after the loop it belongs to has
+            # gone — surfacing as an unraisable "Event loop is closed". `getattr` because
+            # this is the one part of asyncio's subprocess API with no public spelling, and
+            # a missing attribute should be a no-op rather than a crash in a `finally`.
+            transport = getattr(process, "_transport", None)
+            if transport is not None:
+                transport.close()
 
         duration_ms = int((asyncio.get_running_loop().time() - started) * 1000)
         truncated = out_truncated or err_truncated

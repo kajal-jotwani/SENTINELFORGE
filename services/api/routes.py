@@ -161,10 +161,12 @@ def build(settings: Settings) -> APIRouter:
         task_id = uuid.uuid4().hex[:16]
         run = runs(request).start(task_id, payload.prompt)
         # Held on the app so the reference survives this request; without it the task is
-        # only weakly referenced and can be collected mid-run.
-        request.app.state.running.add(
-            asyncio.create_task(tasks.execute(mcp(request), run, payload.target_files))
-        )
+        # only weakly referenced and can be collected mid-run. Discarded on completion, or
+        # the set is a leak that grows one entry per request for the life of the process —
+        # the `Registry` above is bounded precisely so nothing here is unbounded.
+        background = asyncio.create_task(tasks.execute(mcp(request), run, payload.target_files))
+        request.app.state.running.add(background)
+        background.add_done_callback(request.app.state.running.discard)
         return TaskAccepted(task_id=task_id, status="running")
 
     @router.get("/tasks/{task_id}", tags=["tasks"])

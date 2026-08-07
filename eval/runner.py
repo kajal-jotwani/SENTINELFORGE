@@ -105,6 +105,20 @@ def summarise(outcomes: list[Outcome]) -> dict[str, float]:
     }
 
 
+def meets_floor(scores: dict[str, float], floor: dict[str, float]) -> bool:
+    """The gate itself, separated from printing it.
+
+    Both output modes call this. When `--json` decided its own exit code it returned 0
+    unconditionally, so the machine-readable mode — the one CI would use — was the only one
+    that never failed on a regression.
+
+    Driven from `floor` rather than from `scores`, so a metric named in `questions.yaml` that
+    nothing computes is a failure rather than a line nobody notices is missing. A floor is a
+    committed promise; a typo in one should not quietly stop being enforced.
+    """
+    return all(scores.get(metric, -1.0) >= float(minimum) for metric, minimum in floor.items())
+
+
 def report(outcomes: list[Outcome], scores: dict[str, float], floor: dict[str, float]) -> bool:
     print(f"\n  {'question':<28} {'rank':>5}  first hit")
     print(f"  {'-' * 28} {'-' * 5}  {'-' * 40}")
@@ -116,17 +130,17 @@ def report(outcomes: list[Outcome], scores: dict[str, float], floor: dict[str, f
         )
 
     print()
-    passed = True
     for metric, value in scores.items():
         minimum = float(floor.get(metric, 0.0))
-        ok = value >= minimum
-        passed &= ok
-        print(f"  {metric:<14} {value:.3f}   floor {minimum:.3f}   {'ok' if ok else 'BELOW'}")
+        print(
+            f"  {metric:<14} {value:.3f}   floor {minimum:.3f}   "
+            f"{'ok' if value >= minimum else 'BELOW'}"
+        )
 
     misses = [outcome.id for outcome in outcomes if outcome.rank is None]
     if misses:
         print(f"\n  never retrieved: {', '.join(misses)}")
-    return passed
+    return meets_floor(scores, floor)
 
 
 def main() -> int:
@@ -157,12 +171,20 @@ def main() -> int:
         return 1 if arguments.require_model else 0
 
     scores = summarise(outcomes)
+    floor = specification["floor"]
     if arguments.json:
-        print(json.dumps({"questions": len(questions), **scores}, indent=2))
-        return 0
+        passed = meets_floor(scores, floor)
+        print(
+            json.dumps(
+                {"questions": len(questions), **scores, "floor": floor, "passed": passed}, indent=2
+            )
+        )
+        # The same gate as the table. The exit code is the whole point of a gate, and a
+        # `--json` run that always returned 0 was a green CI step for a failing eval.
+        return 0 if passed else 1
 
     print(f"\nretrieval evaluation — {len(questions)} questions, top {DEPTH}")
-    passed = report(outcomes, scores, specification["floor"])
+    passed = report(outcomes, scores, floor)
     print()
     return 0 if passed else 1
 

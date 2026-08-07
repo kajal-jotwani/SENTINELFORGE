@@ -6,6 +6,7 @@ covers. `tests/test_api_mcp_client.py` proves the steps really cross the process
 MCP progress notifications; this covers the HTTP stream above that.
 """
 
+import asyncio
 import json
 from typing import Any
 
@@ -49,6 +50,55 @@ def test_the_stream_delivers_every_step_in_order_then_the_report() -> None:
     assert [step["ordinal"] for step in steps] == sorted(step["ordinal"] for step in steps)
     assert events[-1][0] == "report"
     assert events[-1][1]["execution_status"] == "ran_passed"
+
+
+async def test_a_slow_reader_is_not_silently_truncated() -> None:
+    """The bug this replaced: the loop re-checked `run.finished` before every `get()`, so a
+    run that ended while steps were still queued dropped all of them.
+
+    Measured against a real server before the fix — 14 steps recorded, one frame delivered,
+    and the browser showed a one-line timeline for a seven-step task.
+
+    Reproduced deterministically rather than with sleeps: the reader is parked on `get()`
+    with an empty history, then every step *and* the finish happen before it is scheduled
+    again. That is the ordering a back-pressured socket produces, without the socket.
+    """
+    run = tasks.Run(task_id="t1", prompt="p")
+    delivered: list[dict[str, str]] = []
+
+    async def drain() -> None:
+        async for event in tasks.events(run):
+            delivered.append(event)
+
+    reader = asyncio.create_task(drain())
+    await asyncio.sleep(0)  # let it register its watcher and park on the queue
+
+    for ordinal in range(1, 8):
+        run.record(tasks.Step(ordinal=ordinal, total=7, step=f"s{ordinal}", summary=""))
+    run.finish("done", report={"execution_status": "ran_passed"})
+
+    await asyncio.wait_for(reader, timeout=5)
+
+    steps = [event for event in delivered if event["event"] == "step"]
+    assert len(steps) == 7, f"a finished run dropped queued steps: delivered {len(steps)} of 7"
+    assert delivered[-1]["event"] == "report"
+
+
+async def test_a_stream_opened_after_the_run_finished_still_terminates() -> None:
+    """The other half, and the reason draining to the sentinel alone is not enough: the
+    sentinel went to the watchers that existed when the run finished, and a stream opened
+    afterwards would wait for one that is never coming."""
+    run = tasks.Run(task_id="t1", prompt="p")
+    run.record(tasks.Step(ordinal=1, total=7, step="analyse", summary=""))
+    run.finish("done", report={"execution_status": "ran_passed"})
+
+    async def drain() -> list[dict[str, str]]:
+        return [event async for event in tasks.events(run)]
+
+    # The bug this guards against is a hang, so the timeout is the assertion. Without it the
+    # regression is a job that runs until CI kills it, with no failing test to point at.
+    delivered = await asyncio.wait_for(drain(), timeout=5)
+    assert [event["event"] for event in delivered] == ["step", "report"]
 
 
 def test_a_client_that_connects_late_is_not_shown_half_a_story() -> None:
