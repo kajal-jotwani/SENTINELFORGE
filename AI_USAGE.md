@@ -63,6 +63,17 @@ the whole process. It found, with proof-of-concept in each case:
   against any task id at all
 - `/api/health` reading a flag nothing updates, so it answered `ok` indefinitely after the MCP child was
   killed
+- `python -Ic '<any source>'` running at `RiskClass.SAFE` with the socket block absent, because CPython
+  clusters short options and the check was matching the token `-c` — and, once that was fixed, the same
+  bug one flag over: `-W` takes a value, so `python -W ignore -S -c '<source>'` hid everything after it.
+  The fix for the first review round introduced the second, which is the reason each round is re-reviewed
+  rather than trusted
+- `pytest -q /tmp/<dir>` importing and executing a file outside the workspace and reporting `ran_passed`,
+  which also laundered an unrelated always-green suite into a passing status
+- the task event stream dropping every step still queued when a run ended — measured as 14 steps recorded
+  and one frame delivered, which is why the browser showed a one-line timeline for a seven-step task
+- `tests_passed` true for `ls`, and for `pytest --version`: the field meant "exited 0", so the system was
+  fabricating a test result on its own without any model involved
 
 **Where the tool was wrong.** Recorded because "AI assisted" without this is not a disclosure:
 
@@ -89,7 +100,7 @@ myself, what I watched being checked, and what I am taking on trust.
 | **Prompt injection quarantine** | Asked the deployed app a question that hits the poisoned vendor document and confirmed the withheld-chunks banner names it, then confirmed the planner's `tool` field is an enum so a document cannot add a step. |
 | **The full workflow** | Ran it end to end in a browser against a real spawned MCP server: seven streamed steps, a real diff, tests passing in the sandbox, approve, patch applied on disk. Then ran it again on the already-patched repo and confirmed it reports `never ran` with Approve disabled rather than claiming success. |
 
-**Watched, not independently reproduced.** The 858-test suite, `mypy --strict`, and the retrieval eval. I
+**Watched, not independently reproduced.** The 946-test suite, `mypy --strict`, and the retrieval eval. I
 have read the tests that matter and run `make check`; I have not re-derived every assertion.
 
 **Not verified by me, and I would say so if asked.**

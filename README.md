@@ -82,9 +82,10 @@ did not propose it is refused before any token exists — `patch_id` is readable
 audit trail, and without that check it would be a signature on a document nobody chose.
 
 **A test result is never invented.** Execution status is `not_run | ran_failed | ran_passed | timeout |
-killed`, and "tests passed" renders from `ran_passed` and nothing else. Run the demo task twice: the
-second time there is nothing left to patch, and the report says `never ran` in amber with Approve
-disabled rather than quietly claiming success.
+killed`, and "tests passed" renders from `ran_passed` and nothing else. It also requires that the command
+was a test runner: `ls` exits 0, which is `ran_passed` and is not a passing suite, and neither is
+`pytest --version`. Run the demo task twice — the second time there is nothing left to patch, and the
+report says `never ran` in amber with Approve disabled rather than quietly claiming success.
 
 ---
 
