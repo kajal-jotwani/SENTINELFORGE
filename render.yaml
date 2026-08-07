@@ -1,0 +1,46 @@
+# Render Blueprint. Free plan, Docker runtime, one instance.
+#
+# The defaults below are chosen so the demo works for someone who has no account with
+# anybody: DEFAULT_PROVIDER=deterministic needs no key and no model server, and the
+# embedding weights are baked into the image, so a cold start fetches nothing.
+#
+# To use Groq instead — a real LLM, free tier, no card — set DEFAULT_PROVIDER=groq and
+# OFFLINE=0 in the dashboard and add GROQ_API_KEY. It is two env vars and no redeploy of
+# anything else. OFFLINE=0 is required and is not a formality: it is the switch that admits
+# prompts are leaving the machine, and the UI header turns amber when it is thrown.
+
+services:
+  - type: web
+    name: sentinelforge
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeployTrigger: commit
+    envVars:
+      - key: OFFLINE
+        value: "1"
+      - key: DEFAULT_PROVIDER
+        value: deterministic
+      - key: LOG_LEVEL
+        value: INFO
+      # The free plan has no persistent disk. The index is rebuilt from sample_data at every
+      # cold start, which takes a few seconds and is why that is survivable rather than a
+      # problem to solve with a database.
+      - key: DB_PATH
+        value: /tmp/sentinelforge.db
+      # One origin: FastAPI serves the built SPA, so nothing cross-origin happens in
+      # production and this only matters for a local `npm run dev` against the deployment.
+      - key: CORS_ALLOW_ORIGINS
+        value: http://localhost:5173
+      # Free instances get 0.1 CPU. The defaults assume a laptop; these are what a run can
+      # actually have here without the wall clock firing before the work is done.
+      - key: SANDBOX_WALL_TIMEOUT_S
+        value: "45"
+      - key: SANDBOX_CPU_SECONDS
+        value: "30"
+      - key: SANDBOX_MEMORY_MB
+        value: "160"
+      # Left unset on purpose: API_TOKEN. The brief requires that an evaluator needs no
+      # credential, so access control is off unless someone deliberately turns it on.

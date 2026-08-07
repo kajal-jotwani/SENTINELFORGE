@@ -1,0 +1,54 @@
+# Local, fully offline: the API plus an Ollama sidecar on a private network.
+#
+# `docker compose up --build`, then http://localhost:8000.
+#
+# Ollama needs a model before the API can use it:
+#   docker compose exec ollama ollama pull qwen2.5-coder:1.5b
+#
+# Until then the API answers with a PROVIDER_UNAVAILABLE envelope naming that command. To
+# skip Ollama entirely, set DEFAULT_PROVIDER=deterministic — the workflow completes either
+# way, which is the point of having a provider that needs no model at all.
+
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      # 1 here means the same thing it means in the deployment: no document text and no
+      # prompt leaves this machine. The Ollama sidecar is on a private network, and
+      # OLLAMA_BASE_URL is validated against a loopback-or-service-name allowlist so it
+      # cannot be pointed at a third party by an env var.
+      OFFLINE: "1"
+      DEFAULT_PROVIDER: ollama
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_MODEL: qwen2.5-coder:1.5b
+      LOG_LEVEL: INFO
+    depends_on:
+      ollama:
+        condition: service_started
+    # The sandbox uses OS-level isolation (rlimits, process groups, an environment
+    # allowlist, an injected socket block). Compose does not change that; see §8.1 for what
+    # it does and does not give us.
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS http://127.0.0.1:8000/api/health | grep -q '\"status\":\"ok\"'",
+        ]
+      interval: 30s
+      timeout: 10s
+      start_period: 90s
+      retries: 3
+
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - ollama-models:/root/.ollama
+    # Deliberately not published to the host. It is reachable from the API over the compose
+    # network and from nowhere else, which is what makes "local" true rather than assumed.
+    expose:
+      - "11434"
+
+volumes:
+  ollama-models:
