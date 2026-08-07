@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help install dev lint typecheck test eval check clean
+.PHONY: help install dev lint typecheck test eval check clean openapi web
 
 PY := uv run
 SRC := packages services tests
@@ -45,3 +45,11 @@ check: lint typecheck test eval
 clean:
 	rm -rf .pytest_cache .mypy_cache .ruff_cache
 	find . -name __pycache__ -type d -prune -exec rm -rf {} +
+
+openapi:
+	@$(PY) python -c "import json, pathlib; from services.api.main import create_app; \
+	pathlib.Path('apps/web/openapi.json').write_text(json.dumps(create_app().openapi(), indent=2) + '\n')"
+	@echo "wrote apps/web/openapi.json"
+
+web:
+	cd apps/web && npm ci && npm run build

@@ -210,17 +210,24 @@ async def test_memory_bomb_killed(backend: SubprocessBackend, workspace: Workspa
 
 
 async def test_cpu_spin_timeout(strict_backend: SubprocessBackend, workspace: Workspace) -> None:
-    """Row 5. RLIMIT_CPU plus the wall clock; the run ends, bounded.
+    """Row 5. RLIMIT_CPU plus the wall clock; the run ends, and names what ended it.
 
     Either firing is the control working: RLIMIT_CPU catches it first on an idle machine,
-    the wall clock on a busy one, and neither lets it run away.
+    the wall clock on a busy one. The assertion is on *which*, not on how many seconds —
+    an 8 s budget measured from outside reads as 25 s when the event loop is starved by the
+    rest of the suite, and that number is a fact about the host, not about the control.
+    The loose bound that remains is the one that matters: an uncontained spin never returns.
     """
     script = _script(workspace, "spin.py", "while True:\n    pass\n")
     started = time.monotonic()
     result = await strict_backend.run([sys.executable, script], workspace.path)
 
     assert result.status in {ExecutionStatus.KILLED, ExecutionStatus.TIMEOUT}
-    assert time.monotonic() - started < 20
+    assert any(
+        violation == "wall_timeout" or violation.startswith("signal_")
+        for violation in result.violations
+    ), f"the run ended without naming a limit: {result.violations}"
+    assert time.monotonic() - started < 60
 
 
 # --- 6. output flood ------------------------------------------------------------------------

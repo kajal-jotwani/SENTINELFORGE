@@ -18,6 +18,9 @@ sf-ws-*/
 # Node / frontend
 node_modules/
 dist/
+# Build output. The Dockerfile's node stage produces it; committing it would let the
+# shipped bundle drift from the source it was built from.
+/static/
 
 # Claude Code personal overrides (settings.json is committed)
 .claude/settings.local.json
