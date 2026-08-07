@@ -604,8 +604,12 @@ class SandboxBackend(Protocol):
 
 | Backend | Where | Isolation |
 |---|---|---|
-| `subprocess` | default; **the one Render runs** | POSIX rlimits + process group + scrubbed env + injected network block + path containment |
-| `docker` | local, when the daemon is reachable | `--network=none --read-only --pids-limit=64 --memory=256m --cpus=0.5 --cap-drop=ALL --security-opt=no-new-privileges --user=nobody`, tmpfs workspace |
+| `subprocess` | **the only one implemented, and the one Render runs** | POSIX rlimits + process group + scrubbed env + injected network block + path containment |
+| `docker` | designed, not built (#17, cut) | `--network=none --read-only --pids-limit=64 --memory=256m --cpus=0.5 --cap-drop=ALL --security-opt=no-new-privileges --user=nobody`, tmpfs workspace |
+
+There is no `SANDBOX_BACKEND` setting. One existed, defaulting to `auto`, and nothing read it — a
+configuration that appeared to offer a choice the code could not make. `system_status` reports the backend
+from the live object instead, which cannot disagree with what is running.
 
 We are honest about this in the README and the video: on a free PaaS instance there is no container
 runtime available to us, so the deployed sandbox is OS-level rather than kernel-namespace isolation. The

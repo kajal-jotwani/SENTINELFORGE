@@ -67,7 +67,9 @@ class Settings(BaseSettings):
     db_path: str = "/tmp/sentinelforge.db"  # noqa: S108 — free tier has no persistent disk
     repo_path: str = "sample_data/repo"
 
-    sandbox_backend: Literal["subprocess", "docker", "auto"] = "auto"
+    # No `sandbox_backend`. One existed, defaulting to "auto", and nothing read it — a
+    # setting that appeared to offer a choice the code could not make. `system_status`
+    # reports the backend from the live object, which cannot disagree with what is running.
     sandbox_wall_timeout_s: int = Field(default=30, gt=0)
     sandbox_cpu_seconds: int = Field(default=20, gt=0)
     sandbox_memory_mb: int = Field(default=192, gt=0)
