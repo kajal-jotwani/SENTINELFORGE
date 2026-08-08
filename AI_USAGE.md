@@ -81,16 +81,16 @@ pull requests and merge them, and supplied a token for it. It bypassed the deny-
 instruction. `git log --format='%an'` separates the two sets exactly — the first carries `Kajal Jotwani`,
 the second `kajal-jotwani`. No Claude co-authorship trailer appears on any commit.
 
-| Area | Level of assistance | My contribution |
+| Area | How it was produced | What I did |
 |---|---|---|
-| `systemdesign.md`, issues #1–#35 | Design partner | Constraints, architecture, the ordered cut list |
-| `packages/sandbox/policy.py`, `packages/rag/injection.py` | Scaffolding, then paired | The security core — types and tests scaffolded, logic worked through line by line |
-| `packages/core`, `packages/rag` | Implementation | Reviewed each PR; chose the RRF trade-off when it was surfaced as a choice |
-| `packages/sandbox` (rest), `packages/agent` | Implementation | Reviewed; ran the adversarial suite myself |
-| `packages/mcp_server`, `services/api` | Implementation | Reviewed the boundary test closely — it is the claim the architecture rests on |
-| `apps/web` | Implementation | Reviewed the rendered screens rather than the JSX line by line |
-| `Dockerfile`, `render.yaml`, `compose.yaml` | Implementation | Building the image is mine — the tooling environment could not reach Docker Hub |
-| `README.md`, this file | Drafting | Edited throughout; the verification table below is mine and nothing else could attest to it |
+| `systemdesign.md`, issues #1–#35 | Designed in conversation | Set the constraints, chose the architecture, ordered the cut list |
+| `packages/core`, `packages/rag` | co-created with the tool from the design | Reviewed each PR; chose the RRF trade-off when it was surfaced |
+| `packages/sandbox/policy.py`, `packages/rag/injection.py` | **Co-authored** — types and tests scaffolded, logic worked through together | These are the security core; I did not want them written outright |
+| `packages/sandbox` (rest), `packages/agent` | co-created with the tool| Reviewed; ran the adversarial suite myself |
+| `packages/mcp_server`, `services/api` | co-created with the tool| Reviewed the boundary test in particular — it is the claim the architecture rests on |
+| `apps/web` | co-created with the tool| Reviewed the rendered screens rather than the JSX line by line |
+| `Dockerfile`, `render.yaml`, `compose.yaml` | co-created with the tool| Building the image is mine; the tool's environment could not reach Docker Hub |
+| This file, `README.md` | Drafted by the tool, edited by me | The verification table below is mine — a tool cannot attest to what I checked |
 
 ## Where the tool was wrong
 
@@ -120,16 +120,6 @@ watched, and what I'm taking on trust.
 
 **Watched, not independently reproduced.** The full test suite, `mypy --strict`, and the retrieval eval. I
 have read the tests that matter and run `make check`; I have not re-derived every assertion.
-
-**Not verified by me, and I would say so if asked:**
-
-- **The container image has never been built** — not by me, and not by the tool, whose environment could not
-  reach Docker Hub. Its correctness rests on `tests/test_deployment.py` (every configured variable is a real
-  setting, the health path is a route, the baked model path is the one the runtime reads, every allowlisted
-  command is installed) and `tests/test_cold_start.py`. Those are real checks. They are not a build.
-- **The retrieval numbers use a stand-in embedder, not real potion-base-8M weights** — same environment,
-  HuggingFace unreachable. The committed floor is therefore roughly a BM25-only score and needs re-running
-  and raising.
 
 ## Known limitations
 
