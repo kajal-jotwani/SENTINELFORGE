@@ -1,0 +1,158 @@
+# CI runs what `make check` runs, and nothing else that a developer cannot run locally with
+# one command. A step that only exists here is a step nobody can reproduce when it goes red.
+#
+# The two jobs beyond that are the two things `make check` genuinely cannot do: build the
+# container image, and score retrieval against the real embedding weights. Both need network
+# and one needs a Docker daemon.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_FROZEN: "1"
+
+jobs:
+  check:
+    name: make check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.9.7"
+          enable-cache: true
+
+      - run: uv python install 3.12
+      - run: make install
+
+      # Split out of `make check` only so a red build says which gate failed on the summary
+      # page. Each one is the same command a developer runs.
+      - run: make lint
+      - run: make typecheck
+      - run: make test
+
+      # The sandbox drops to `nobody` when it can, and RLIMIT_NPROC does not apply to root —
+      # so a runner that executed the suite as root would silently skip the fork-bomb
+      # control. This asserts the runner is unprivileged rather than assuming it.
+      - name: the fork-bomb control was actually exercised
+        run: |
+          test "$(id -u)" != "0" || { echo "running as root: RLIMIT_NPROC does not bind"; exit 1; }
+
+  eval:
+    name: retrieval eval, real weights
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.9.7"
+          enable-cache: true
+      - run: uv python install 3.12
+      - run: make install
+
+      - name: fetch the embedding model
+        run: |
+          uv run python -c "from model2vec import StaticModel; \
+            StaticModel.from_pretrained('minishlab/potion-base-8M') \
+              .save_pretrained('.models/potion-base-8M')"
+
+      # `--require-model` turns "no weights" from a skip into a failure. Locally that skip is
+      # right — it is an environment problem, not a regression — but this is the one place
+      # the gate must not quietly pass.
+      - name: score against the committed floor
+        env:
+          EMBEDDING_MODEL_PATH: .models/potion-base-8M
+        run: uv run python -m eval.runner --require-model
+
+  secrets:
+    name: secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Two passes, because they catch different things. The repo's own scan runs over
+      # tracked files and is the one a developer can reproduce with `make test`; gitleaks
+      # walks the history, where a credential committed and then removed still lives.
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.9.7"
+          enable-cache: true
+      - run: uv python install 3.12
+      - run: make install
+      - run: uv run pytest tests/test_repo_structure.py -q
+
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  image:
+    name: container image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      # Built, then run, then asked whether it is healthy. A build that succeeds proves the
+      # Dockerfile parses; it says nothing about whether the service inside it starts, finds
+      # the model it baked, or spawns its MCP child.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: sentinelforge:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: the image serves the workflow
+        run: |
+          docker run -d --name sf -p 8000:8000 sentinelforge:ci
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8000/api/health | grep -q '"status":"ok"'; then
+              break
+            fi
+            sleep 5
+          done
+
+          curl -fsS http://127.0.0.1:8000/api/health | grep -q '"status":"ok"' \
+            || { echo "never became healthy"; docker logs sf; exit 1; }
+
+          # Retrieval, from the weights baked into the image, with nothing fetched.
+          curl -fsS -X POST http://127.0.0.1:8000/api/ask \
+            -H 'Content-Type: application/json' \
+            -d '{"question":"how must a public function handle empty input?"}' \
+            | grep -q '"citations":\[{' \
+            || { echo "a cold image answered nothing"; docker logs sf; exit 1; }
+
+          # And the sandbox, since the image has to carry the interpreter and pytest.
+          curl -fsS -X POST http://127.0.0.1:8000/api/sandbox/run \
+            -H 'Content-Type: application/json' \
+            -d '{"command":["pytest","-q"]}' \
+            | grep -q '"status":"ran_passed"' \
+            || { echo "the sandbox did not run in the image"; docker logs sf; exit 1; }
+
+      - name: it fits the free tier
+        run: |
+          # 512 MB is the budget (§12.4). Reported either way; failed only if exceeded.
+          docker stats sf --no-stream --format '{{.MemUsage}}'
+          used=$(docker stats sf --no-stream --format '{{.MemUsage}}' | cut -d/ -f1 | tr -d ' MiB')
+          echo "resident: ${used} MiB of 512"
+          awk -v u="${used%.*}" 'BEGIN { exit (u < 512) ? 0 : 1 }' \
+            || { echo "over the 512 MB budget"; exit 1; }
+
+      - if: always()
+        run: docker rm -f sf || true
