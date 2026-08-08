@@ -60,8 +60,12 @@ COPY --from=web /build/static ./static/
 # Unprivileged, and it matters here rather than as hygiene: RLIMIT_NPROC does not apply to
 # root, so a sandbox running as root has no fork-bomb control at all. `system_status`
 # reports which of the two this is.
+# /opt/models is chowned as well as /app. The model is written by root during the build; if
+# the runtime user cannot read it, the service starts, indexes nothing, and answers 503 to
+# every question — which is exactly what the image did before this line existed.
 RUN useradd --create-home --uid 10001 sentinel \
-    && chown -R sentinel:sentinel /app
+    && chown -R sentinel:sentinel /app /opt/models \
+    && chmod -R a+rX /opt/models
 USER sentinel
 
 # /tmp because the free tier has no persistent disk; the index is rebuilt from sample_data

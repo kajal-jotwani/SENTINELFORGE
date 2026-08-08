@@ -76,9 +76,9 @@ Stated plainly, because a disclosure that requires reading between the lines is 
 **Issues #1–#12** were written interactively in the terminal, one issue at a time, each reviewed before it
 was committed. Every commit and push in that range is mine.
 
-**Issues #13 onward** were delegated: with the deadline close I authorised the tool to commit, push, open
-pull requests and merge them, and supplied a token for it. It bypassed the deny-list above at my
-instruction. `git log --format='%an'` separates the two sets exactly — the first carries `Kajal Jotwani`,
+**Issues #13 onward** were delegated with commit access: with the deadline close I authorised the tool to
+commit, push, open pull requests and merge them, and supplied a token for it. It bypassed the deny-list
+above through wrapper scripts, at my instruction. `git log --format='%an'` separates the two sets exactly — the first carries `Kajal Jotwani`,
 the second `kajal-jotwani`. No Claude co-authorship trailer appears on any commit.
 
 | Area | How it was produced | What I did |
@@ -120,6 +120,18 @@ watched, and what I'm taking on trust.
 
 **Watched, not independently reproduced.** The full test suite, `mypy --strict`, and the retrieval eval. I
 have read the tests that matter and run `make check`; I have not re-derived every assertion.
+
+**Not verified by me, and I would say so if asked:**
+
+- **The container image had never been built** at the time this was written — not locally, and not by the
+  tooling, whose environment could not reach Docker Hub. Its correctness rested on
+  `tests/test_deployment.py` (every configured variable is a real setting, the health path is a route, the
+  baked model path is the one the runtime reads, every allowlisted command is installed) and
+  `tests/test_cold_start.py`. Those are real checks and they are not a build — which CI then demonstrated
+  by building the image and finding the embedding model would not load inside it.
+- **The retrieval numbers use a stand-in embedder, not real potion-base-8M weights.** The committed floor
+  is therefore roughly a BM25-only score, and needs re-running and raising once the real weights have been
+  scored.
 
 ## Known limitations
 
