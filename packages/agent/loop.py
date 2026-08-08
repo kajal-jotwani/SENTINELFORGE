@@ -488,17 +488,35 @@ def _strip_line_numbers(numbered: str) -> str:
     return "\n".join(lines) + "\n" if lines else ""
 
 
-_FENCE = re.compile(r"```(?:[A-Za-z0-9_+-]*)\n(.*?)```", re.S)
+# Both delimiters are anchored to the start of a line, because a file can legitimately
+# contain three backticks — this module does — and an unanchored closing delimiter ends the
+# block there. The truncated prefix still parses and still holds every definition name, so
+# nothing downstream catches it: the diff just silently deletes the tail of the file.
+_FENCE = re.compile(r"^```[A-Za-z0-9_+-]*[ \t]*\n(.*?)^```", re.M | re.S)
 
 
 def _fenced_python(text: str) -> str | None:
-    """The largest fenced block in a model's reply, or None.
+    """The best fenced block in a model's reply, or None.
 
-    Largest rather than first: a model that prefaces the file with a one-line snippet of
-    the change would otherwise have the snippet written to disk as the whole file.
+    Longest *among those that parse*, rather than longest outright. A model that shows the
+    changed lines first and the whole file second would otherwise get the snippet written to
+    disk; a model whose prose happens to be longer than its code would get the prose. If
+    nothing parses the longest block is returned anyway, so `_usable_source` rejects it and
+    the caller falls back rather than this function deciding on its own.
     """
-    blocks = _FENCE.findall(text)
-    return max(blocks, key=len) if blocks else None
+    blocks: list[str] = _FENCE.findall(text)
+    if not blocks:
+        return None
+    parseable = [block for block in blocks if _parses(block)]
+    return max(parseable or blocks, key=len)
+
+
+def _parses(source: str) -> bool:
+    try:
+        ast.parse(source)
+    except (SyntaxError, ValueError):
+        return False
+    return True
 
 
 def _definitions(tree: ast.AST) -> set[str]:
@@ -519,6 +537,11 @@ def _usable_source(source: str, updated: str) -> str | None:
     this makes the change *correct*; the sandbox run and the human approval do that. It
     makes the change reviewable instead of destructive.
     """
+    # Normalised before the comparison, not after. A reply identical to the original but for
+    # its final newline is not a change, and letting it through produces an empty unified
+    # diff that `propose_patch` rejects — losing the AST fallback to a difference that is not
+    # one.
+    updated = updated if updated.endswith("\n") else updated + "\n"
     if not updated.strip() or updated == source:
         return None
     try:
@@ -527,7 +550,7 @@ def _usable_source(source: str, updated: str) -> str | None:
         return None
     if _definitions(before) - _definitions(after):
         return None
-    return updated if updated.endswith("\n") else updated + "\n"
+    return updated
 
 
 def _function_name(prompt: str) -> str | None:

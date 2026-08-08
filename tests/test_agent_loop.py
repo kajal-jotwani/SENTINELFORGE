@@ -509,3 +509,43 @@ async def test_the_report_says_which_engine_wrote_the_patch() -> None:
 def test_every_patch_author_has_a_description() -> None:
     """The summary interpolates it, so a new member without one is a KeyError at runtime."""
     assert all(author.description for author in PatchAuthor)
+
+
+# --- the two ways the reply reader got it wrong ---------------------------------------------
+
+
+def test_a_file_containing_backticks_is_not_truncated_at_them() -> None:
+    """Found by review. The closing delimiter was unanchored, so a file with three backticks
+    in it — a docstring showing a fenced example, which this repo has — ended the block
+    early. The prefix parses and keeps every definition name, so nothing downstream notices:
+    the diff just deletes the tail."""
+    file_with_fence = (
+        'def show() -> str:\n    """Usage:\n\n    ```\n    show()\n    ```\n    """\n'
+        "    return LABEL\n\n\nLABEL = 'x'\n"
+    )
+    reply = f"```python\n{file_with_fence}```\n"
+    assert _fenced_python(reply) == file_with_fence
+
+
+def test_prose_longer_than_the_code_does_not_win() -> None:
+    """Longest-that-parses, not longest. Otherwise a chatty model's explanation, fenced as
+    output, is what gets written to disk."""
+    prose = "```\n" + ("this is not python at all and it is very long. " * 12) + "\n```\n"
+    reply = prose + f"```python\n{ANALYZE}```"
+    assert _fenced_python(reply) == ANALYZE
+
+
+def test_a_reply_differing_only_in_its_final_newline_is_not_a_change() -> None:
+    """Found by review. It used to be accepted, `build` returned an empty diff, and
+    `propose_patch` failed the step — losing the AST fallback to a non-difference."""
+    assert _usable_source(ANALYZE, ANALYZE.rstrip("\n")) is None
+
+
+async def test_a_newline_only_reply_still_yields_the_ast_patch() -> None:
+    loop, tools, _ = loop_backed_by(f"```python\n{ANALYZE.rstrip(chr(10))}\n```")
+    report = await loop.run("t1", PROMPT, ["textstats/analyze.py"])
+
+    assert report.patch_id is not None
+    assert 'raise ValueError("text must not be empty")' in proposed_diff(tools)
+    propose = next(r for r in report.steps if r.step is Step.PROPOSE)
+    assert propose.payload["patch_author"] == PatchAuthor.FALLBACK.value

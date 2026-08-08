@@ -246,6 +246,17 @@ arbitrary source, so gating `-c` alone gates the spelling, not the capability), 
 `cat`/`ls`, and an approval gate on anything that can express arbitrary code. The Docker backend is
 designed in §8.1 and not built.
 
+**That is why the deployed default is `deterministic`, and it is a security decision rather than a
+cost one.** With a provider configured the agent's patch is written by the model, so the code
+`pytest` imports during the pre-approval run is model-authored. Against the isolation above, a model
+that wrote a hostile file would reach whatever the server's uid reaches — and a patch runs *before*
+anyone approves it, because running is what produces the evidence to approve on. The deployment
+therefore ships the AST transform, whose output is a guard clause or nothing. Set
+`DEFAULT_PROVIDER=groq|ollama` to get model-written diffs locally, where the blast radius is yours.
+Every model reply is still checked before it becomes a diff — it must parse, differ, and drop no
+existing definition — but those checks catch a careless model, not a hostile one, and the report
+labels which engine wrote each patch so the two are never confused.
+
 **`RLIMIT_NPROC` does not apply to root.** Measured: as root, a limit of 10 permitted 40 forks; as
 `nobody`, the same limit blocked at 9. The container runs unprivileged so the control binds, and
 `system_status` reports whether it actually does — a limit that silently doesn't apply is worse than no
