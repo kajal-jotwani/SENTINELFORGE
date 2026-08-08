@@ -202,13 +202,18 @@ make test     # pytest only
 the build instead of turning up mid-demo:
 
 ```
-recall@1 0.600   recall@3 0.700   recall@5 0.800   MRR 0.675
+recall@1 1.000   recall@3 1.000   recall@5 1.000   MRR 1.000
 ```
 
-> Read that with its caveat: it was measured against a stand-in embedder, not the real weights, because
-> the machine it was built on couldn't reach HuggingFace. It's therefore close to a BM25-only score, the
-> real model should beat it, and the committed floor should be raised once you've run `make eval` with
-> real weights.
+> Measured against real `potion-base-8M` weights over the five documents and small repository in
+> `sample_data/`. Read it for what it is: at this corpus size it is a sanity gate, not a benchmark,
+> and a perfect score says these ten questions are answerable — not that retrieval is solved. What it
+> does buy is a real floor: `eval/questions.yaml` sits one question below each metric, so a regression
+> fails `make check` instead of turning up mid-demo.
+>
+> Five of the ten share no vocabulary with the passage that answers them — *"is it acceptable to build a
+> command string and run it?"* has to reach a paragraph that says "argument list, never through a shell" —
+> which is the part BM25 alone fails and the reason retrieval is hybrid.
 
 **Adversarial tests.** 36 of the 1006, one per row of the threat table in
 [`systemdesign.md`](systemdesign.md) §8.3 — path traversal, symlink escape, fork bomb, memory bomb, CPU
