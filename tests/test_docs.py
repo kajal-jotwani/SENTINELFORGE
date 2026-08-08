@@ -49,15 +49,28 @@ def test_the_disclosure_names_what_was_not_verified() -> None:
     the answer can be "not this part"."""
     assert "Not verified by me" in AI_USAGE
     assert "never been built" in AI_USAGE, "the unbuilt image has to be disclosed"
-    assert "stand-in embedder" in AI_USAGE, "the eval caveat has to be disclosed"
+    assert "ten questions over five documents" in AI_USAGE, "the eval's scale has to be disclosed"
 
 
-def test_the_readme_carries_the_same_eval_caveat() -> None:
-    """The measured number is quotable out of context; the caveat travels with it."""
-    numbers = re.search(r"recall@1\s+([\d.]+)", README)
-    assert numbers, "the README no longer reports a measured score"
-    assert "stand-in embedder" in README
-    assert "should be raised" in README
+def test_the_readme_reports_a_score_the_build_enforces() -> None:
+    """A number in a README is quotable out of context. This one has to be a number the eval
+    gate would actually fail on, or it is decoration.
+
+    This used to assert the stand-in-embedder caveat travelled with the score. Now that the
+    score is measured against real weights the useful guarantee is a different one: the README
+    cannot quote a recall the committed floor does not defend.
+    """
+    import yaml
+
+    floor = yaml.safe_load((REPO_ROOT / "eval" / "questions.yaml").read_text())["floor"]
+    reported = re.search(r"recall@1\s+([\d.]+)", README)
+    assert reported, "the README no longer reports a measured score"
+    assert float(reported.group(1)) >= floor["recall_at_1"], (
+        "the README quotes a recall@1 below the floor the build enforces"
+    )
+    # The scale travels with the number, because ten questions on five documents is a sanity
+    # gate and a bare 1.000 reads as a benchmark result.
+    assert "sanity gate, not a benchmark" in README
 
 
 def test_the_readme_documents_the_one_command() -> None:

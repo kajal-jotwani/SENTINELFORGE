@@ -129,9 +129,10 @@ have read the tests that matter and run `make check`; I have not re-derived ever
   baked model path is the one the runtime reads, every allowlisted command is installed) and
   `tests/test_cold_start.py`. Those are real checks and they are not a build — which CI then demonstrated
   by building the image and finding the embedding model would not load inside it.
-- **The retrieval numbers use a stand-in embedder, not real potion-base-8M weights.** The committed floor
-  is therefore roughly a BM25-only score, and needs re-running and raising once the real weights have been
-  scored.
+- **The retrieval eval is ten questions over five documents.** I ran it against the real
+  potion-base-8M weights myself and every question ranked its source first, so the committed floor is
+  real rather than a placeholder. But a corpus this size cannot tell me retrieval is good — only that
+  these ten questions are answerable and that a regression would be caught.
 
 ## Known limitations
 

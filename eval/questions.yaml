@@ -14,14 +14,16 @@ floor:
   # Committed floor. `make eval` exits non-zero below these, so a retrieval regression fails
   # the build instead of turning up during a demo.
   #
-  # Measured against the stand-in embedder described in the README, not the real
-  # potion-base-8M weights, because this environment cannot reach HuggingFace. The real
-  # model can only score higher, so these hold as a floor — but they are lower than the
-  # numbers the deployment will produce, and should be raised once the weights are in.
-  recall_at_1: 0.4
-  recall_at_3: 0.7
-  recall_at_5: 0.8
-  mrr: 0.55
+  # Measured against real potion-base-8M weights: every question ranks its source first, so
+  # all four metrics are 1.000. The floor is one question below that — with ten questions the
+  # granularity is 0.1, so 0.9 means "one question may drift out of place, two fails the
+  # build". A floor set at the measured value would fail on nothing.
+  recall_at_1: 0.9
+  recall_at_3: 0.9
+  recall_at_5: 0.9
+  # Rank-sensitive rather than binary, so it is set slightly lower: one question slipping to
+  # rank 2 costs 0.05, to rank 3 costs 0.067.
+  mrr: 0.85
 
 questions:
   - id: empty-input-policy
