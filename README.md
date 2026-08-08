@@ -1,189 +1,219 @@
-# SentinelForge
+<h1 align="center">SentinelForge</h1>
 
-A privacy-first AI developer platform: an **MCP server** that owns every core operation, a **local RAG
-index** that answers with verifiable citations, and a **sandboxed agent** that proposes code changes,
-runs them in a disposable copy, and applies nothing without human approval.
+<p align="center">
+  A privacy-first AI developer platform.<br>
+  Ask questions about your documents and code, get a reviewable patch, run it in a sandbox — approve nothing you haven't read.
+</p>
 
-The design of record is [`systemdesign.md`](systemdesign.md). This file is how to run it and what it does
-not do.
+<p align="center">
+  <img alt="Python 3.12" src="https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white">
+  <img alt="Typed" src="https://img.shields.io/badge/mypy-strict-2f6f9f">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-1006-2ea44f">
+  <img alt="MCP" src="https://img.shields.io/badge/MCP-12%20tools-6f42c1">
+  <img alt="No torch" src="https://img.shields.io/badge/runs%20in-512MB-orange">
+</p>
 
 ---
 
-## Run it
+Point it at a document set and a repository. Ask a question and get an answer with citations you can
+click through to the exact page, section, or line. Or give it a coding task, and get back a plan, the
+evidence it used, a unified diff, and real test output from a disposable copy of your repo.
+
+Nothing is written to your repository until you press Approve.
+
+**Everything runs locally by default.** Embeddings are computed on your machine, the index is a local
+SQLite file, and with `DEFAULT_PROVIDER=ollama` or `deterministic` no bytes leave the host.
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Features](#features)
+- [How it works](#how-it-works)
+- [Configuration](#configuration)
+- [API](#api)
+- [Development](#development)
+- [Limitations](#limitations)
+
+## Quick start
 
 ```bash
-make install     # Python 3.12 via uv
-make check       # ruff + mypy --strict + 858 tests + retrieval eval
-make dev         # http://localhost:8000
+git clone https://github.com/kajal-jotwani/SENTINELFORGE.git
+cd SENTINELFORGE
+make install          # Python 3.12 via uv
+OFFLINE=0 make dev    # fetches embedding weights once, then serves :8000
 ```
 
-`make dev` needs embedding weights. Either let it fetch them once:
+Open <http://localhost:8000>. A corpus is already indexed — five documents and a small Python project —
+so every screen works immediately with nothing to upload.
 
-```bash
-OFFLINE=0 make dev
-```
+<details>
+<summary><b>Staying fully offline</b></summary>
 
-or download them ahead of time and stay offline:
+Download the weights ahead of time, then run with no network at all:
 
 ```bash
 uv run python -c "from model2vec import StaticModel; \
   StaticModel.from_pretrained('minishlab/potion-base-8M').save_pretrained('.models/potion-base-8M')"
+
 EMBEDDING_MODEL_PATH=.models/potion-base-8M make dev
 ```
 
-The container image bakes the weights in, so a deployed instance fetches nothing at all.
+The container image bakes the weights in, so a deployed instance fetches nothing.
+</details>
 
-**With Docker**, the whole thing including an Ollama sidecar:
+<details>
+<summary><b>Docker, with a local LLM</b></summary>
 
 ```bash
 docker compose up --build
-docker compose exec ollama ollama pull qwen2.5-coder:1.5b   # optional; see Providers
+docker compose exec ollama ollama pull qwen2.5-coder:1.5b
 ```
 
-**Working on the web app** — `cd apps/web && npm install && npm run dev` serves it on :5173 and proxies
-`/api` to :8000. In production FastAPI serves the built bundle itself, so there is one origin and no CORS.
+Then set `DEFAULT_PROVIDER=ollama`.
+</details>
 
----
+<details>
+<summary><b>Working on the frontend</b></summary>
 
-## What it does
+```bash
+cd apps/web && npm install && npm run dev   # :5173, proxies /api to :8000
+```
 
-Open the app and there is already a corpus in it: five documents and a small Python project, indexed at
-startup. Nothing to upload before anything works.
+In production FastAPI serves the built bundle, so there is one origin and no CORS.
+</details>
 
-| Screen | What it is for |
-|---|---|
-| **Ingest** | The corpus. Add a document, see chunk counts, delete. Each row carries an injection badge. |
-| **Ask** | Retrieval with citations. Every card names its file and exact span — page, section, or line range — and expands to the text that span points at. |
-| **Task** | The workflow: a prompt, a live step timeline, the plan, cited evidence, a unified diff, approve or reject, and a report that says what was actually verified. |
-| **System** | Health, the local/external badge, the MCP tools discovered from the live session, index stats, sandbox limits, and the audit trail. |
+## Features
 
-The API is documented at `/docs`, generated from the code. The web client's types are generated from that
-same schema, and a test fails the build if the committed schema is not the one the code produces.
+**Retrieval you can verify**
+- PDF, Markdown, plain text, JSON, Python, JavaScript and TypeScript
+- Every citation names a file *and* an exact span — `guide.pdf p.3`, `analyze.py:41-45`, `Handbook > Security`
+- Click a citation to expand the text that span points at
+- Content-hash deduplication, incremental re-indexing, and deletion
 
----
+**A sandbox that says what it actually did**
+- Disposable workspace — your repository is copied, never opened for writing
+- CPU, memory, process, file-size and output limits, enforced before `exec`
+- Network off by default; command and module allowlists; argv only, never a shell
+- Execution status is `not_run · ran_failed · ran_passed · timeout · killed`, and "tests passed" renders
+  from `ran_passed` alone
 
-## The three claims worth checking
+**Approval that can't be skipped**
+- `apply_patch` requires a token bound to `sha256` of one exact diff
+- Single-use, expiring, and consumed in the same transaction as the write
+- Approving a patch against a task that didn't propose it is refused before a token exists
 
-**The MCP boundary is a process boundary.** `services/api` spawns `python -m packages.mcp_server` and
-talks to it over stdio. It imports no domain package — a test walks the AST of every module under
-`services/api/**` and fails the build on an import of `packages.rag`, `packages.sandbox`,
-`packages.agent` or `packages.mcp_server`. The System screen lists the twelve tools the client enumerated
-from the live session, so what you see there is evidence rather than a claim.
+**Untrusted documents stay untrusted**
+- Invisible-character sanitisation, scored detection, quarantine, and fencing
+- The planner's `tool` field is an enum, so a document has no channel to add an action
+- Quarantined sources stay visible in the UI and their exclusion is stated in the answer
 
-The server also runs standalone, so MCP Inspector or Claude Desktop can connect to it:
+## How it works
+
+```mermaid
+graph LR
+    UI[React SPA] -->|HTTPS + SSE| API[FastAPI]
+    API -.->|MCP over stdio| MCP[MCP server<br/>12 tools]
+    MCP --> RAG[retrieval]
+    MCP --> AGENT[agent loop]
+    MCP --> SB[sandbox]
+    RAG --> DB[(SQLite + numpy)]
+    SB --> WS[/tmp workspace copy/]
+    style MCP fill:#6f42c1,color:#fff
+    style SB fill:#b02a37,color:#fff
+```
+
+The dotted line is a real process boundary. `services/api` spawns `python -m packages.mcp_server` and
+talks to it over stdio — it imports no domain package, and a test walks the AST of every module under
+`services/api/**` to keep it that way. The System screen lists the tools the client enumerated from the
+live session, so it's evidence rather than a claim.
+
+The server runs standalone too, so MCP Inspector or Claude Desktop can connect:
 
 ```bash
 uv run python -m packages.mcp_server
 ```
 
-**Nothing is applied without a human.** `apply_patch` requires a token bound to `sha256` of the exact
-diff, single-use and expiring. The Approve button is what mints it. Approving a patch against a task that
-did not propose it is refused before any token exists — `patch_id` is readable from the unauthenticated
-audit trail, and without that check it would be a signature on a document nobody chose.
+### The task loop
 
-**A test result is never invented.** Execution status is `not_run | ran_failed | ran_passed | timeout |
-killed`, and "tests passed" renders from `ran_passed` and nothing else. It also requires that the command
-was a test runner: `ls` exits 0, which is `ran_passed` and is not a passing suite, and neither is
-`pytest --version`. Run the demo task twice — the second time there is nothing left to patch, and the
-report says `never ran` in amber with Approve disabled rather than quietly claiming success.
+`analyse → plan → retrieve → propose_patch → sandbox_exec → self_critique → final_report`
 
----
+Each step is typed, persisted, and streamed to the browser as it happens. The patch is applied to the
+**workspace copy** to test it — that needs no approval, because it's disposable. Only writing to your
+real repository is gated.
 
-## Providers
+## Configuration
 
-| `DEFAULT_PROVIDER` | Needs | Data processing |
+Copy `.env.example` to `.env`. Every variable is read in one place, `packages/core/config.py`.
+
+| Provider | Requires | Data processing |
 |---|---|---|
-| `deterministic` | nothing at all | **local** |
-| `ollama` | a local Ollama and a pulled model | **local** |
-| `groq` | `GROQ_API_KEY`, `OFFLINE=0` | **external** |
-| `anthropic` | a paid key, `OFFLINE=0` | **external** |
+| `deterministic` | nothing | **local** |
+| `ollama` | local Ollama + a pulled model | **local** |
+| `groq` | `GROQ_API_KEY`, `OFFLINE=0` | external |
+| `anthropic` | a paid key, `OFFLINE=0` | external |
 
-The deployed demo runs `deterministic`, and that is not a stub: it produces a real plan, derives a real
-patch from the AST, and runs it in the sandbox. A rate limit during evaluation cannot break the workflow.
+`deterministic` is not a stub — it produces a real plan, derives a patch from the AST, and runs it in the
+sandbox. A rate limit can't break the workflow.
 
-`OFFLINE=1` is enforced twice — `Settings` refuses to construct with an external provider, and the
-provider registry refuses again in case a `Settings` object was built unvalidated. `OLLAMA_BASE_URL` is
-validated against a loopback allowlist, so "local" cannot be turned off by one environment variable.
+`OFFLINE=1` is enforced twice: `Settings` refuses to construct with an external provider, and the provider
+registry refuses again in case a `Settings` was built unvalidated. `OLLAMA_BASE_URL` is checked against a
+loopback allowlist, so "local" can't be switched off by one environment variable. The header badge shows
+**LOCAL** or **EXTERNAL** on every screen — and `unknown` in amber when it can't tell, rather than
+assuming.
 
-The header badge shows **LOCAL** or **EXTERNAL** on every screen, from `system_status`. When it cannot
-tell, it says `unknown` in amber rather than assuming local.
+<details>
+<summary><b>Sandbox limits</b></summary>
 
----
+| Variable | Default | Controls |
+|---|---|---|
+| `SANDBOX_WALL_TIMEOUT_S` | 30 | wall clock, then `killpg` |
+| `SANDBOX_CPU_SECONDS` | 20 | `RLIMIT_CPU` |
+| `SANDBOX_MEMORY_MB` | 192 | `RLIMIT_AS` |
+| `SANDBOX_MAX_PROCESSES` | 64 | `RLIMIT_NPROC` — the fork-bomb control |
+| `SANDBOX_MAX_OUTPUT_BYTES` | 262144 | streaming cap, then kill |
+| `SANDBOX_UID` / `SANDBOX_GID` | 65534 | privilege drop; `RLIMIT_NPROC` does not bind for root |
+</details>
 
-## Retrieval
+## API
 
-Static embeddings (`model2vec` potion-base-8M, 256-dim, numpy only — no torch, because the deployment has
-512 MB of RAM) fused with a hand-rolled BM25 by reciprocal rank fusion.
+OpenAPI at `/docs`, generated from the code. The web client's types are generated from the same schema,
+and a test fails the build if the committed schema isn't the one the code produces.
 
-`make eval` scores ten questions against a committed floor and `make check` runs it, so a regression fails
-the build rather than turning up mid-demo:
+| | |
+|---|---|
+| `POST /api/ingest` · `GET /api/documents` · `DELETE /api/documents/{id}` | corpus |
+| `POST /api/ask` | cited answers |
+| `POST /api/tasks` · `GET /api/tasks/{id}` | coding tasks |
+| `POST /api/tasks/{id}/approve` · `/reject` | the approval gate |
+| `POST /api/sandbox/run` | direct execution |
+| `GET /api/health` · `GET /api/system` · `GET /api/audit` | operations |
+
+## Development
+
+```bash
+make check    # ruff + mypy --strict + 1006 tests + retrieval eval
+make eval     # retrieval scores against a committed floor
+make test     # pytest only
+```
+
+`make check` is the single gate, and it's what CI runs.
+
+**Retrieval evaluation.** Ten questions with expected sources, scored on every run so a regression fails
+the build instead of turning up mid-demo:
 
 ```
 recall@1 0.600   recall@3 0.700   recall@5 0.800   MRR 0.675
 ```
 
-**Read that number with its caveat.** It was measured against a stand-in embedder, not the real weights,
-because the machine this was built on cannot reach HuggingFace. It is therefore close to a BM25-only
-score and the real model should beat it — the committed floor sits just under it and **should be raised**
-once you have run `make eval` with the real weights. Two questions are never retrieved today
-(`incident-root-cause`, `service-limits`); both are ones a semantic model should get, and both are written
-to share no vocabulary with the passage that answers them.
+> Read that with its caveat: it was measured against a stand-in embedder, not the real weights, because
+> the machine it was built on couldn't reach HuggingFace. It's therefore close to a BM25-only score, the
+> real model should beat it, and the committed floor should be raised once you've run `make eval` with
+> real weights.
 
-Retrieved content is data, never instructions. Four layers: sanitise (invisible characters, including tag
-characters that a naive scanner reads straight past), detect and score, quarantine above a threshold, and
-fence what survives. The planner's `tool` field is an enum, so a document has no channel through which to
-add an action to the plan. A quarantined document stays visible in the UI and its exclusion is stated in
-the answer — hiding it would make a thin answer look like a complete one.
-
----
-
-## Known limitations
-
-Nothing below should be a discovery.
-
-**The deployed sandbox is OS-level, not kernel-namespace.** A free PaaS instance has no container runtime,
-so isolation is rlimits, process groups, an environment allowlist, path containment and an injected socket
-block. Code that does reach execution — `pytest` running the repository's own tests, which is the intended
-case — runs as the server's uid and can read and write outside the workspace, and can reach the network
-through `ctypes`, which patching the `socket` module does not cover. The workspace copy protects your
-repository from the *patch*; it does not sandbox a hostile test file. What remains load-bearing is what
-decides **what gets to run at all**: the command allowlist, an allowlist on `python -m` modules
-(`timeit -s` executes arbitrary source, so gating `-c` alone gates the spelling rather than the
-capability), read containment on `cat`/`ls`, and an approval gate on anything that can express arbitrary
-code. The Docker backend (#17) is designed in §8.1 and not built.
-
-**`RLIMIT_NPROC` does not apply to root.** Measured: as root a limit of 10 permitted 40 forks; as `nobody`
-the same limit blocked at 9. The container runs unprivileged so the control binds, and `system_status`
-reports whether it actually is — a limit that silently does not apply is worse than no limit.
-
-**Static embeddings, not a transformer.** potion-base-8M has no attention and no context sensitivity. It
-was chosen because 512 MB of RAM and no torch is a hard constraint, and BM25 fusion is what covers the
-gap. The eval above is the measured version of that trade rather than an assertion about it.
-
-**Code is chunked by line windows snapped to top-level definitions, not by AST.** Time budget. Line ranges
-are correct, which is what the citation requirement actually needs; a tree-sitter split would give better
-chunk boundaries.
-
-**Nothing survives a restart.** The free tier has no persistent disk. SQLite lives in `/tmp`, the index is
-rebuilt from `sample_data/` at every cold start, and task reports are in memory, bounded to the last 50.
-
-**Rate limiting is in-process.** One instance, so a shared store would need a database the free tier
-expires. Behind a proxy that does not forward a real client IP, every caller shares one bucket.
-
-**Access control is one optional shared token.** `API_TOKEN` gates mutating routes when set, and is off by
-default because an evaluator must not need a credential. There are no users and no roles.
-
-**Not built:** multi-tenancy, durable storage, horizontal scale, token-level streaming, Kubernetes.
-
-### What I would do next
-
-The Docker sandbox backend, because it closes the whole of the first limitation rather than mitigating it.
-Then AST chunking for code, and a re-ranker over the fused candidates — the eval set is already in place to
-say whether either actually helped.
-
----
-
-## Layout
+**Adversarial tests.** 36 of the 1006, one per row of the threat table in
+[`systemdesign.md`](systemdesign.md) §8.3 — path traversal, symlink escape, fork bomb, memory bomb, CPU
+spin, output flood, network egress, secret exfiltration, shell metacharacters, approval replay, token
+rebinding, injection quarantine, and fabricated pass results.
 
 ```
 packages/core          settings, JSON logging with request ids, the error envelope
@@ -193,13 +223,51 @@ packages/agent         the seven-step loop, patching, provider registry
 packages/mcp_server    tool registry, 12 tools, 1 resource, 1 prompt, stdio entrypoint
 services/api           FastAPI: an MCP client, and nothing else
 apps/web               React 19 + Vite + TypeScript + Tailwind
-eval                   10 questions, the runner, and the committed floor
-tests                  858 tests, including one per row of the §8.3 threat table
+eval                   10 questions, the runner, the committed floor
 ```
 
-`make check` is the single command: ruff, `mypy --strict`, the tests, and the retrieval eval. It is what
-CI runs.
+## Limitations
+
+Nothing here should be a discovery.
+
+**The deployed sandbox is OS-level, not kernel-namespace.** A free PaaS instance has no container runtime,
+so isolation is rlimits, process groups, an environment allowlist, path containment, and an injected
+socket block. Code that reaches execution — `pytest` running the repository's own tests, the intended case
+— runs as the server's uid, can read and write outside the workspace, and can reach the network through
+`ctypes`, which patching the `socket` module doesn't cover. The workspace copy protects your repository
+from the *patch*; it does not sandbox a hostile test file. What stays load-bearing is what decides **what
+gets to run at all**: the command allowlist, an allowlist on `python -m` modules (`timeit -s` executes
+arbitrary source, so gating `-c` alone gates the spelling, not the capability), read containment on
+`cat`/`ls`, and an approval gate on anything that can express arbitrary code. The Docker backend is
+designed in §8.1 and not built.
+
+**`RLIMIT_NPROC` does not apply to root.** Measured: as root, a limit of 10 permitted 40 forks; as
+`nobody`, the same limit blocked at 9. The container runs unprivileged so the control binds, and
+`system_status` reports whether it actually does — a limit that silently doesn't apply is worse than no
+limit.
+
+**Static embeddings, not a transformer.** potion-base-8M has no attention and no context sensitivity. It
+was chosen because 512 MB of RAM and no torch is a hard constraint; BM25 fusion covers part of the gap.
+The eval above is the measured version of that trade rather than an assertion about it.
+
+**Code is chunked by line windows snapped to top-level definitions, not by AST.** Line ranges are exact,
+which is what citations need. A tree-sitter split would give better boundaries.
+
+**Nothing survives a restart.** The free tier has no persistent disk. SQLite lives in `/tmp`, the index is
+rebuilt from `sample_data/` at every cold start, and task reports are in memory, bounded to the last 50.
+
+**Rate limiting is in-process**, so behind a proxy that doesn't forward a real client IP, every caller
+shares one bucket. **Access control is one optional shared token** (`API_TOKEN`), off by default. There
+are no users and no roles.
+
+**Not built:** multi-tenancy, durable storage, horizontal scale, token-level streaming.
+
+### Next
+
+The Docker sandbox backend, because it closes the first limitation rather than mitigating it. Then AST
+chunking for code, and a re-ranker over the fused candidates — the eval set is already in place to say
+whether either actually helped.
 
 ---
 
-[`AI_USAGE.md`](AI_USAGE.md) records how this was built, and which parts were independently verified.
+Design of record: [`systemdesign.md`](systemdesign.md) · AI tooling disclosure: [`AI_USAGE.md`](AI_USAGE.md)
