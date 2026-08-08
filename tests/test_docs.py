@@ -63,3 +63,29 @@ def test_the_readme_carries_the_same_eval_caveat() -> None:
 def test_the_readme_documents_the_one_command() -> None:
     for command in ("make install", "make check", "make dev"):
         assert command in README
+
+
+def test_no_document_claims_a_commit_policy_the_history_contradicts() -> None:
+    """This file said every commit was made by hand, and then more than twenty were not.
+
+    A disclosure with a false line in it is worse than no disclosure, so the claim is
+    checked against `git log` rather than left to be noticed.
+    """
+    import shutil
+    import subprocess
+
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("git not available")
+    log = subprocess.run(
+        [git, "log", "--format=%an"], cwd=REPO_ROOT, capture_output=True, text=True, check=False
+    )
+    if log.returncode != 0:
+        pytest.skip("not a git checkout")
+
+    authors = {line for line in log.stdout.split("\n") if line}
+    if len(authors) > 1:
+        assert "wrapper scripts" in AI_USAGE or "commit access" in AI_USAGE, (
+            "the history has commits from more than one authoring mode; AI_USAGE.md must say so"
+        )
+    assert "all commits and pushes were\nmade by me" not in AI_USAGE
