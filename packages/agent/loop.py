@@ -15,6 +15,7 @@ Two properties the design turns on, and both are types rather than instructions:
   an explicit disqualifier, and a type is a stronger guarantee than a prompt.
 """
 
+import ast
 import json
 import re
 import time
@@ -28,6 +29,31 @@ from packages.core.types import Severity
 from packages.rag.injection import ToolName
 
 from .providers import CompletionRequest, Message, ModelProvider, Role
+
+
+class PatchAuthor(StrEnum):
+    """Which engine actually produced the diff.
+
+    Recorded rather than inferred, because with a provider configured there are two of them
+    and the fallback is silent by design. A run where the model was called and its reply was
+    thrown away looks identical to one where no model was configured, unless the report says
+    which happened — and "the model wrote this" is exactly the kind of claim this system is
+    supposed to be able to prove.
+    """
+
+    MODEL = "model"
+    TRANSFORM = "ast_transform"
+    FALLBACK = "ast_transform_after_model_declined"
+    NONE = "none"
+
+    @property
+    def description(self) -> str:
+        return {
+            PatchAuthor.MODEL: "written by the configured model",
+            PatchAuthor.TRANSFORM: "derived from the AST; no model configured",
+            PatchAuthor.FALLBACK: "the model's reply was unusable, so this is the AST transform",
+            PatchAuthor.NONE: "no patch",
+        }[self]
 
 
 class Step(StrEnum):
@@ -116,6 +142,18 @@ PLAN_INSTRUCTION = (
     + ", ".join(t.value for t in ToolName)
     + '>", "why": "..."}]}. '
     "Any other text will be discarded."
+)
+
+# The patch prompt deliberately does NOT include retrieved evidence. The task and the file
+# being edited are its only inputs, so a poisoned document cannot reach the step that writes
+# code — invariant 6 holds on this path without needing the model to cooperate.
+PATCH_INSTRUCTION = (
+    "You are editing exactly one file in a Python repository.\n"
+    "Return the COMPLETE updated file inside a single ```python fenced block. "
+    "No prose, no explanation, no diff — the whole file as it should be written to disk.\n"
+    "Make the smallest change that satisfies the task. Preserve every existing import, "
+    "function and docstring you were not asked to change. The result must be valid "
+    "Python 3.12. If the current code already satisfies the task, return it unchanged."
 )
 
 
@@ -222,7 +260,7 @@ class AgentLoop:
         diff: str | None = None
         risks: list[str] = []
         proposal_error: str | None = None
-        candidate = await self._candidate_diff(prompt, targets)
+        candidate, author = await self._candidate_diff(prompt, targets)
 
         if candidate is None:
             proposal_error = (
@@ -247,8 +285,9 @@ class AgentLoop:
                 record(
                     Step.PROPOSE,
                     StepStatus.OK,
-                    f"Patch touching {', '.join(proposed.get('touched_files', []))}.",
-                    {"patch_id": patch_id, "risk_notes": risks},
+                    f"Patch touching {', '.join(proposed.get('touched_files', []))} "
+                    f"({author.description}).",
+                    {"patch_id": patch_id, "risk_notes": risks, "patch_author": author.value},
                     started,
                 )
             except Exception as exc:
@@ -354,14 +393,29 @@ class AgentLoop:
         except Exception:
             return None
 
-    async def _candidate_diff(self, prompt: str, targets: list[str]) -> str | None:
-        """Derive a diff for the task, or return None rather than inventing one."""
+    async def _candidate_diff(
+        self, prompt: str, targets: list[str]
+    ) -> tuple[str | None, PatchAuthor]:
+        """Derive a diff for the task, or return None rather than inventing one.
+
+        Two sources, in order. A configured model rewrites the file and its answer is
+        accepted only if it survives `_usable_source`; if there is no model, or the model
+        returns something unusable, the AST guard transform is tried instead. The fallback
+        is what keeps the deployed demo working when a free-tier rate limit fires mid-run.
+
+        The `PatchAuthor` comes back with the diff because the fallback is otherwise
+        invisible, and an unattributed patch is the one claim in this report a reviewer
+        could not check.
+        """
         from .patching import build
         from .providers import DeterministicProvider
 
         function = _function_name(prompt)
-        if function is None:
-            return None
+        model_writes_patches = not isinstance(self._provider, DeterministicProvider)
+        # Without a model the AST transform is the only source, and it needs a function to
+        # aim at. With one, the prompt no longer has to name a function for this to work.
+        if function is None and not model_writes_patches:
+            return None, PatchAuthor.NONE
 
         for path in targets or []:
             # A file the agent cannot read is one it cannot patch. Try the next target
@@ -370,10 +424,43 @@ class AgentLoop:
             if read is None:
                 continue
             source = _strip_line_numbers(str(read.get("content") or ""))
-            patched = DeterministicProvider.guard_patch(source, function)
-            if patched is not None:
-                return build(path, source, patched)
-        return None
+
+            if model_writes_patches:
+                patched = await self._model_patch(prompt, path, source)
+                if patched is not None:
+                    return build(path, source, patched), PatchAuthor.MODEL
+
+            if function is not None:
+                patched = DeterministicProvider.guard_patch(source, function)
+                if patched is not None:
+                    author = PatchAuthor.FALLBACK if model_writes_patches else PatchAuthor.TRANSFORM
+                    return build(path, source, patched), author
+        return None, PatchAuthor.NONE
+
+    async def _model_patch(self, prompt: str, path: str, source: str) -> str | None:
+        """Ask the configured provider to rewrite the file. Returns None on any doubt.
+
+        A provider failure is not a task failure: the caller falls back to the AST
+        transform, which is why this swallows the error rather than raising it. What it
+        must not do is hide that the fallback happened — that is what `PatchAuthor` is for.
+        """
+        try:
+            response = await self._provider.complete(
+                CompletionRequest(
+                    messages=[
+                        Message(role=Role.SYSTEM, content=PATCH_INSTRUCTION),
+                        Message(
+                            role=Role.USER,
+                            content=f"File: {path}\n\n```python\n{source}```\n\nTask: {prompt}",
+                        ),
+                    ],
+                    max_tokens=4000,
+                )
+            )
+        except Exception:
+            return None
+        fenced = _fenced_python(response.text)
+        return _usable_source(source, fenced) if fenced is not None else None
 
 
 def _extract_json(text: str) -> dict[str, Any]:
@@ -399,6 +486,48 @@ def _strip_line_numbers(numbered: str) -> str:
         for line in numbered.splitlines()
     ]
     return "\n".join(lines) + "\n" if lines else ""
+
+
+_FENCE = re.compile(r"```(?:[A-Za-z0-9_+-]*)\n(.*?)```", re.S)
+
+
+def _fenced_python(text: str) -> str | None:
+    """The largest fenced block in a model's reply, or None.
+
+    Largest rather than first: a model that prefaces the file with a one-line snippet of
+    the change would otherwise have the snippet written to disk as the whole file.
+    """
+    blocks = _FENCE.findall(text)
+    return max(blocks, key=len) if blocks else None
+
+
+def _definitions(tree: ast.AST) -> set[str]:
+    return {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+    }
+
+
+def _usable_source(source: str, updated: str) -> str | None:
+    """Accept a model's rewrite only if it is safe to turn into a diff.
+
+    Four conditions, and every one of them exists because a model failing this way is more
+    likely than a model succeeding maliciously: the reply has to parse as Python, it has to
+    differ from the original, and it must not have dropped a definition the file already
+    had — the common failure is a model that abbreviates the tail of a long file. None of
+    this makes the change *correct*; the sandbox run and the human approval do that. It
+    makes the change reviewable instead of destructive.
+    """
+    if not updated.strip() or updated == source:
+        return None
+    try:
+        before, after = ast.parse(source), ast.parse(updated)
+    except SyntaxError:
+        return None
+    if _definitions(before) - _definitions(after):
+        return None
+    return updated if updated.endswith("\n") else updated + "\n"
 
 
 def _function_name(prompt: str) -> str | None:

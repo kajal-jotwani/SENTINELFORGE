@@ -17,16 +17,21 @@ from pydantic import ValidationError
 
 from packages.agent.loop import (
     AgentLoop,
+    PatchAuthor,
     PlanStep,
     Step,
     StepRecord,
     StepStatus,
     _describe,
+    _fenced_python,
+    _function_name,
+    _usable_source,
 )
 from packages.agent.providers import (
     CompletionRequest,
     CompletionResponse,
     DeterministicProvider,
+    Processing,
 )
 from packages.rag.injection import ToolName
 
@@ -339,3 +344,168 @@ async def test_risk_notes_reach_the_report(tmp_path: Any) -> None:
     report = await loop.run("t1", PROMPT, ["textstats/analyze.py"])
     assert any("credential" in note for note in report.risk_notes)
     assert "credential" in report.critique
+
+
+# --- model-written patches ------------------------------------------------------------------
+#
+# The AST transform handles one shape of change: insert an empty-input guard. With a provider
+# configured the diff comes from the model instead, and the interesting cases are all the ways
+# a model's reply is not usable — so the property under test is that the loop degrades to the
+# AST path rather than writing whatever came back.
+
+
+class ScriptedProvider:
+    """A model-backed provider. Not a `DeterministicProvider` subclass, which is what makes
+    the loop route the patch step through it."""
+
+    data_processing: Processing = "local"
+    name = "scripted"
+    model = "scripted-v1"
+
+    def __init__(self, reply: str | Exception) -> None:
+        self._reply = reply
+        self.prompts: list[str] = []
+
+    async def complete(self, request: CompletionRequest) -> CompletionResponse:
+        joined = "\n".join(message.content for message in request.messages)
+        self.prompts.append(joined)
+        # The planner is a separate call with a separate schema; leave it working so these
+        # tests exercise the patch step rather than failing one step earlier.
+        if '"summary"' in joined and '"steps"' in joined:
+            return await DeterministicProvider().complete(request)
+        if isinstance(self._reply, Exception):
+            raise self._reply
+        return CompletionResponse(
+            text=self._reply, provider=self.name, model=self.model, data_processing="local"
+        )
+
+
+def loop_backed_by(reply: str | Exception) -> tuple[AgentLoop, FakeTools, ScriptedProvider]:
+    provider = ScriptedProvider(reply)
+    tools = FakeTools()
+    return AgentLoop(provider, tools), tools, provider
+
+
+def proposed_diff(tools: FakeTools) -> str:
+    return str(next(args for name, args in tools.calls if name == "propose_patch")["unified_diff"])
+
+
+REWRITTEN = '''def average_word_length(text):
+    """Return the mean word length."""
+    if not text.strip():
+        raise ValueError("text must not be empty")
+    words = text.split()
+    return sum(len(w) for w in words) / len(words)
+'''
+
+
+async def test_a_configured_model_writes_the_diff() -> None:
+    loop, tools, _ = loop_backed_by(f"Here you go:\n\n```python\n{REWRITTEN}```\n")
+    report = await loop.run("t1", PROMPT, ["textstats/analyze.py"])
+
+    assert report.patch_id is not None
+    diff = proposed_diff(tools)
+    # The model's wording, which the AST transform would never produce.
+    assert 'raise ValueError("text must not be empty")' in diff
+    assert "text.strip()" in diff
+
+
+async def test_the_patch_prompt_carries_no_retrieved_evidence() -> None:
+    """Invariant 6 on the one path that writes code. The retrieved handbook text is in the
+    fake's `retrieve_context` reply; it must not appear in what the model was asked."""
+    loop, _, provider = loop_backed_by(f"```python\n{REWRITTEN}```")
+    await loop.run("t1", PROMPT, ["textstats/analyze.py"])
+
+    patch_prompt = provider.prompts[-1]
+    assert "Every public function must reject empty input" not in patch_prompt
+    assert "engineering_handbook.md" not in patch_prompt
+
+
+@pytest.mark.parametrize(
+    ("reply", "why"),
+    [
+        ("no code fence here at all", "a reply with no fenced block"),
+        ("```python\ndef broken(:\n```", "a reply that does not parse"),
+        (f"```python\n{ANALYZE}```", "a reply identical to the original"),
+        ("```python\n\n```", "an empty block"),
+    ],
+)
+async def test_an_unusable_reply_falls_back_to_the_ast_transform(reply: str, why: str) -> None:
+    loop, tools, _ = loop_backed_by(reply)
+    report = await loop.run("t1", PROMPT, ["textstats/analyze.py"])
+
+    assert report.patch_id is not None, f"{why} should not lose the patch"
+    # The AST transform's exact wording, which none of the replies above contain.
+    assert 'raise ValueError("text must not be empty")' in proposed_diff(tools)
+
+
+async def test_a_reply_that_drops_a_definition_is_refused() -> None:
+    """The common long-file failure: the model abbreviates the tail. Accepting that would
+    turn a one-line request into a deletion the reviewer has to notice."""
+    truncated = "def average_word_length(text):\n    return 0\n"
+    both = ANALYZE + "\n\ndef top_words(text):\n    return []\n"
+    assert _usable_source(both, truncated) is None
+    # The same file with a body change and nothing dropped is accepted, so the check above
+    # is refusing the deletion rather than refusing every edit.
+    assert _usable_source(both, both.replace("return []", 'return ["a"]')) is not None
+
+
+async def test_a_provider_failure_is_not_a_task_failure() -> None:
+    """A free-tier rate limit mid-demo degrades to the AST path instead of failing."""
+    loop, tools, _ = loop_backed_by(RuntimeError("429 rate limited"))
+    report = await loop.run("t1", PROMPT, ["textstats/analyze.py"])
+
+    assert report.patch_id is not None
+    assert 'raise ValueError("text must not be empty")' in proposed_diff(tools)
+
+
+async def test_a_model_lifts_the_requirement_that_the_prompt_name_a_function() -> None:
+    """Without a model the AST transform needs a target to aim at, so a prompt naming no
+    function produces nothing. With one, it does not."""
+    vague = "Reject blank strings before dividing."
+    assert _function_name(vague) is None
+
+    without_model, _, _ = loop_with()
+    assert (await without_model.run("t1", vague, ["textstats/analyze.py"])).patch_id is None
+
+    with_model, _, _ = loop_backed_by(f"```python\n{REWRITTEN}```")
+    assert (await with_model.run("t2", vague, ["textstats/analyze.py"])).patch_id is not None
+
+
+def test_the_largest_fenced_block_wins() -> None:
+    """A model that shows the changed lines first and the file second would otherwise have
+    the snippet written to disk as the whole file."""
+    reply = f"```python\nif not text:\n    raise ValueError('x')\n```\n```python\n{ANALYZE}```"
+    assert _fenced_python(reply) == ANALYZE
+
+
+def test_a_missing_trailing_newline_is_restored() -> None:
+    """difflib renders a missing final newline as `\\ No newline at end of file`, which then
+    has to survive `git apply`. Cheaper to normalise here."""
+    updated = _usable_source(ANALYZE, ANALYZE.replace("words = ", "parts = ").rstrip("\n"))
+    assert updated is not None and updated.endswith("\n")
+
+
+async def test_the_report_says_which_engine_wrote_the_patch() -> None:
+    """The fallback is silent by design, so the attribution is the only way to tell a
+    model-written patch from the AST transform standing in for one."""
+    written, _, _ = loop_backed_by(f"```python\n{REWRITTEN}```")
+    report = await written.run("t1", PROMPT, ["textstats/analyze.py"])
+    propose = next(r for r in report.steps if r.step is Step.PROPOSE)
+    assert propose.payload["patch_author"] == PatchAuthor.MODEL.value
+
+    declined, _, _ = loop_backed_by(RuntimeError("429 rate limited"))
+    report = await declined.run("t2", PROMPT, ["textstats/analyze.py"])
+    propose = next(r for r in report.steps if r.step is Step.PROPOSE)
+    assert propose.payload["patch_author"] == PatchAuthor.FALLBACK.value
+    assert "unusable" in propose.summary
+
+    no_model, _, _ = loop_with()
+    report = await no_model.run("t3", PROMPT, ["textstats/analyze.py"])
+    propose = next(r for r in report.steps if r.step is Step.PROPOSE)
+    assert propose.payload["patch_author"] == PatchAuthor.TRANSFORM.value
+
+
+def test_every_patch_author_has_a_description() -> None:
+    """The summary interpolates it, so a new member without one is a KeyError at runtime."""
+    assert all(author.description for author in PatchAuthor)
