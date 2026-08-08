@@ -262,11 +262,6 @@ are no users and no roles.
 
 **Not built:** multi-tenancy, durable storage, horizontal scale, token-level streaming.
 
-### Next
-
-The Docker sandbox backend, because it closes the first limitation rather than mitigating it. Then AST
-chunking for code, and a re-ranker over the fused candidates — the eval set is already in place to say
-whether either actually helped.
 
 ---
 
