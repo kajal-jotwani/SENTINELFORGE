@@ -98,8 +98,8 @@ export function Ingest() {
               onChange={(event) => setCollection(event.target.value as Collection)}
               className={inputClass}
             >
-              <option value="docs">docs — policies and specifications</option>
-              <option value="repo">repo — source the agent may patch</option>
+              <option value="docs">Documents — policies, specs, incident notes</option>
+              <option value="repo">Code — source files, searchable alongside the docs</option>
             </select>
           </Field>
           <input
@@ -114,8 +114,13 @@ export function Ingest() {
           />
         </div>
 
-        <p className="mt-3 text-xs text-ink-700">
-          The sample corpus is indexed at startup, so this is only needed to add to it.
+        <p className="mt-3 text-xs leading-relaxed text-ink-700">
+          A sample corpus is already indexed, so every screen works without uploading anything.
+          Files are parsed, split into passages and embedded on this machine — nothing is sent
+          anywhere. Uploading makes a file searchable; the repository the agent may <em>patch</em>{" "}
+          is set by <code className="font-mono">REPO_PATH</code> at deploy time, because accepting a
+          whole repository over HTTP means an archive-extraction path the sandbox would then have
+          to defend.
         </p>
 
         {result && (

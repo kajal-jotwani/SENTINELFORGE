@@ -20,6 +20,19 @@ const EXAMPLE_FILES = "textstats/analyze.py";
 
 type Phase = "idle" | "running" | "done" | "failed";
 
+// The machine name stays visible beside it: the step names are what the audit trail and the
+// MCP progress notifications carry, so hiding them would make the screen and the record
+// disagree about what happened.
+const STEP_LABEL: Record<string, string> = {
+  analyse: "Understanding the task",
+  plan: "Planning the tool calls",
+  retrieve: "Finding the governing policy",
+  propose_patch: "Writing a reviewable diff",
+  sandbox_exec: "Running the tests in isolation",
+  self_critique: "Checking its own work",
+  final_report: "Reporting what was verified",
+};
+
 const EXECUTION: Record<string, { tone: Tone; label: string }> = {
   ran_passed: { tone: "good", label: "tests ran and passed" },
   ran_failed: { tone: "bad", label: "tests ran and failed" },
@@ -173,7 +186,10 @@ export function Task() {
                 <span className="w-6 shrink-0 font-mono text-xs text-ink-700">
                   {step.ordinal}
                 </span>
-                <span className="w-32 shrink-0 font-mono text-xs text-signal">{step.step}</span>
+                <span className="w-48 shrink-0">
+                  <span className="block text-ink-200">{STEP_LABEL[step.step] ?? step.step}</span>
+                  <span className="block font-mono text-[11px] text-ink-700">{step.step}</span>
+                </span>
                 <span className="min-w-0 flex-1 text-ink-400">{step.summary}</span>
               </li>
             ))}
