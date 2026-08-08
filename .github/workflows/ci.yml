@@ -16,6 +16,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Least privilege by default; a job that needs more asks for it. Without this the token
+# inherits whatever the repository default is, which is how the secret scan started failing
+# with a 403 it could not explain.
+permissions:
+  contents: read
+
 env:
   UV_FROZEN: "1"
 
@@ -79,6 +85,11 @@ jobs:
     name: secret scan
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # gitleaks lists the pull request's commits to scan only what the PR adds, so it needs
+    # read access to pull requests. This job is the only one that does.
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v4
         with:
